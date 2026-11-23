@@ -73,22 +73,32 @@ class ImageRenderer:
     def __init__(self) -> None:
         self.mock = os.getenv("MOCK_MODE", "0") == "1"
         self.edit_mode = os.getenv("EDIT_MODE", "txt2img").lower()
+        self.backend = os.getenv("IMAGE_BACKEND", "sd-turbo").lower()
         self.lock = threading.Lock()
         self.counter = 0
         if not self.mock:
             import torch
-            from diffusers import AutoPipelineForText2Image
-            self.device = "cuda" if torch.cuda.is_available() else "cpu"
-            if self.device == "cpu":
-                raise RuntimeError("Image model requires CUDA in this prototype. Set MOCK_MODE=1 to test without GPU.")
-            model_id = os.getenv("IMAGE_MODEL", "stabilityai/sd-turbo")
-            self.pipe = AutoPipelineForText2Image.from_pretrained(
-                model_id, torch_dtype=torch.float16, variant="fp16"
-            ).to("cuda")
+            model_id = os.getenv("IMAGE_MODEL", "black-forest-labs/FLUX.2-klein-4B" if self.backend == "flux2-klein" else "stabilityai/sd-turbo")
             self.edit_pipe = None
-            if self.edit_mode == "img2img":
-                from diffusers import AutoPipelineForImage2Image
-                self.edit_pipe = AutoPipelineForImage2Image.from_pipe(self.pipe)
+            if self.backend == "flux2-klein":
+                # See the official model card. Flux2KleinPipeline handles T2I
+                # and image-guided editing with the same weights.
+                from diffusers import Flux2KleinPipeline
+                self.pipe = Flux2KleinPipeline.from_pretrained(model_id, torch_dtype=torch.bfloat16)
+                if os.getenv("FLUX_CPU_OFFLOAD", "1") == "1":
+                    self.pipe.enable_model_cpu_offload()  # less VRAM, slower
+                else:
+                    self.pipe.to("cuda")
+            elif self.backend == "sd-turbo":
+                from diffusers import AutoPipelineForText2Image
+                self.pipe = AutoPipelineForText2Image.from_pretrained(
+                    model_id, torch_dtype=torch.float16, variant="fp16"
+                ).to("cuda")
+                if self.edit_mode == "img2img":
+                    from diffusers import AutoPipelineForImage2Image
+                    self.edit_pipe = AutoPipelineForImage2Image.from_pipe(self.pipe)
+            else:
+                raise ValueError(f"Unknown IMAGE_BACKEND={self.backend!r}; use 'sd-turbo' or 'flux2-klein'")
 
     def render(self, prompt: str, previous: Image.Image | None = None) -> Image.Image:
         with self.lock:
@@ -105,6 +115,17 @@ class ImageRenderer:
             import torch
             gen = torch.Generator(device="cuda").manual_seed(int(os.getenv("SEED", "42")))
             with torch.inference_mode():
+                if self.backend == "flux2-klein":
+                    width = int(os.getenv("IMAGE_WIDTH", "768"))
+                    height = int(os.getenv("IMAGE_HEIGHT", "768"))
+                    arguments = dict(
+                        prompt=prompt, width=width, height=height,
+                        guidance_scale=1.0, num_inference_steps=4,
+                        generator=gen,
+                    )
+                    if self.edit_mode == "img2img" and previous is not None:
+                        arguments["image"] = previous.convert("RGB").resize((width, height))
+                    return self.pipe(**arguments).images[0]
                 if self.edit_pipe is not None and previous is not None:
                     return self.edit_pipe(
                         prompt=prompt, image=previous.resize((512, 512)),
