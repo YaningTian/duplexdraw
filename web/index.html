@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>DuplexDraw · 流式语音生图实验</title>
+<style>
+:root{font-family:system-ui,-apple-system,"Noto Sans SC",sans-serif;background:#f4f6fb;color:#203047}
+body{margin:0 auto;max-width:960px;padding:26px}h1{margin:0 0 5px}small,.muted{color:#64748b}
+.panel{background:#fff;border:1px solid #dfe5ee;border-radius:14px;padding:20px;margin:18px 0}
+.layout{display:grid;grid-template-columns:1fr 1fr;gap:18px}.image{width:100%;aspect-ratio:1/1;object-fit:contain;background:#e9eef5;border-radius:10px}
+button{border:0;border-radius:9px;background:#1d5ab9;color:#fff;padding:11px 17px;cursor:pointer;margin-right:8px}
+button.secondary{background:#e6ebf2;color:#203047}button:disabled{opacity:.45}
+textarea{width:100%;min-height:80px;box-sizing:border-box;border:1px solid #d0d9e4;border-radius:9px;padding:9px;font-size:15px}
+pre{white-space:pre-wrap;word-break:break-word;font-size:13px}.metric{font-size:13px;color:#50627b}
+@media(max-width:700px){.layout{grid-template-columns:1fr}}
+</style></head>
+<body>
+<h1>DuplexDraw</h1><p class="muted">全双工语音→文字→图片实验（单用户、本地开发版）</p>
+<div class="panel"><b>连接状态：</b><span id="status">连接中…</span><p>
+<button id="start" disabled>🎙 开始录音</button><button id="stop" disabled class="secondary">停止录音</button><button id="reset" class="secondary">重置画布</button></p>
+<small>请允许麦克风访问。本地测试请通过 http://localhost:8000 打开；浏览器需支持 AudioWorklet。</small></div>
+<div class="layout">
+  <div class="panel"><h3>识别文字与语义</h3><div id="transcript">（尚无文字）</div>
+  <h4>当前生成 Prompt</h4><pre id="prompt">—</pre><p class="metric" id="stats">—</p></div>
+  <div class="panel"><h3>实时画布</h3><img class="image" id="image" alt="正在等待图像"/></div>
+</div>
+<div class="panel"><h3>文本注入测试（不需要麦克风）</h3>
+<p class="muted">先输入“画一只猫”，再输入“坐在草地上”，再输入“不对换成雪地”。每次点击追加到当前对话。</p>
+<textarea id="text" placeholder="输入一段新增指令"></textarea><p><button id="send">追加文字并生成</button></p></div>
+<script>
+const $=id=>document.getElementById(id);let ws,ctx,stream,worklet,muteGain,recording=false;
+function connect(){ws=new WebSocket(`ws://${location.host}/ws`);ws.binaryType='arraybuffer';
+ws.onopen=()=>{$('status').textContent='已连接';$('start').disabled=false};
+ws.onclose=()=>{$('status').textContent='连接断开';$('start').disabled=true;setTimeout(connect,1500)};
+ws.onmessage=e=>{const m=JSON.parse(e.data);
+if(m.type==='ready')$('status').textContent=m.mock?'已连接（MOCK 模式：录音不会识别）':'已连接（真实模型）';
+if(m.type==='transcript')$('transcript').textContent=m.text||'（尚无文字）';
+if(m.type==='scheduled'){$('prompt').textContent=m.prompt;$('stats').textContent=`已排队：${m.operation} 版本 ${m.revision}`}
+if(m.type==='working')$('stats').textContent=`正在生成版本 ${m.revision} …`;
+if(m.type==='image'){$('image').src='data:image/png;base64,'+m.png_base64;$('prompt').textContent=m.prompt;
+ $('stats').textContent=`版本 ${m.revision} · 排队 ${m.queue_ms}ms · 生图 ${m.render_ms}ms`}
+if(m.type==='reset_done'){$('transcript').textContent='（尚无文字）';$('prompt').textContent='—';$('image').removeAttribute('src');$('stats').textContent='已重置'}
+if(m.type==='error'){$('stats').textContent='错误：'+m.message;console.error(m.message)}
+};}
+function to16k(samples,srcRate){const outputLen=Math.floor(samples.length*16000/srcRate);const out=new Int16Array(outputLen);
+ for(let i=0;i<outputLen;i++){const pos=i*srcRate/16000;const j=Math.floor(pos);const a=pos-j;
+  const x=(samples[j]||0)*(1-a)+(samples[j+1]??samples[j]??0)*a;
+  out[i]=Math.max(-32768,Math.min(32767,Math.round(x*32767)))}return out.buffer}
+async function start(){if(recording||ws.readyState!==1)return;
+try{stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true}});
+ ctx=new AudioContext();await ctx.audioWorklet.addModule('/static/capture-worklet.js');
+ worklet=new AudioWorkletNode(ctx,'mic-capture');const src=ctx.createMediaStreamSource(stream);
+ worklet.port.onmessage=e=>{if(recording&&ws.readyState===1)ws.send(to16k(e.data,ctx.sampleRate))};
+ muteGain=ctx.createGain();muteGain.gain.value=0;src.connect(worklet);worklet.connect(muteGain);muteGain.connect(ctx.destination);
+ recording=true;$('start').disabled=true;$('stop').disabled=false;$('status').textContent='录音中 · 同时可生成图片';
+}catch(e){alert('无法启用麦克风：'+e.message)}}
+async function stop(){recording=false;$('start').disabled=false;$('stop').disabled=true;
+if(stream)stream.getTracks().forEach(t=>t.stop());if(ctx)await ctx.close();ctx=null;stream=null;
+if(ws.readyState===1)ws.send(JSON.stringify({type:'flush'}));$('status').textContent='录音已停止'}
+$('start').onclick=start;$('stop').onclick=stop;
+$('reset').onclick=()=>{if(ws.readyState===1)ws.send(JSON.stringify({type:'reset'}))};
+$('send').onclick=()=>{const value=$('text').value.trim();if(value&&ws.readyState===1){ws.send(JSON.stringify({type:'text',value}));$('text').value=''}};
+connect();
+</script></body></html>
