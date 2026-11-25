@@ -5,12 +5,54 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from .control import SceneController
+from .control import COLORS, SceneController
 
 ALLOWED_OPERATIONS = {"generate", "edit", "undo", "reset", "noop"}
+
+
+def style_change(current: str, utterance: str, revision: int) -> ScenePlan | None:
+    """Handle only explicit, complete style commands, including spoken tails."""
+    if not current:
+        return None
+    compact = re.sub(r"[\s，,。！？!?]", "", utterance)
+    compact = re.sub(r"^(?:嗯|呃|额)+", "", compact)
+    pattern = re.compile(
+        r"(?:请|帮我)?(?:改成|换成|改为|变成)(日式动漫|动漫|动画|水彩|油画|写实)(?:版本|版|风格)?(?:的|吧|呢)?"
+    )
+    matches = list(pattern.finditer(compact))
+    if not matches or "".join(m.group() for m in matches) != compact:
+        return None
+    styles = [
+        "日式动漫" if m.group(1) in {"日式动漫", "动漫", "动画"} else m.group(1)
+        for m in matches
+    ]
+    if len(set(styles)) != 1:
+        return None
+    style = styles[0]
+    # Remove conflicting style declarations, while retaining scene and objects.
+    scene = re.sub(
+        r"(?:日式动漫|动漫|动画|水彩|油画|写实)(?:电影感|摄影)?(?:风格|质感)?",
+        "",
+        current,
+    )
+    if style != "写实":
+        scene = re.sub(r"摄影质感|照片级质感|照片级", "", scene)
+    scene = re.sub(r"[，,；;：:\s]+$", "", scene)
+    prompt = f"{scene}，{style}风格"
+    operation = (
+        "noop" if current.endswith(f"，{style}风格") and prompt == current else "edit"
+    )
+    return ScenePlan(
+        revision,
+        operation,
+        prompt,
+        f"改为{style}风格，保留场景、人物、构图和氛围",
+        source="local_fast",
+    )
 
 
 @dataclass(frozen=True)
@@ -211,13 +253,35 @@ class HybridScenePlanner:
         utterance: str,
         revision: int,
     ) -> tuple[ScenePlan | None, str | None]:
+        style_plan = style_change(current_prompt, utterance, revision)
+        if style_plan is not None:
+            self.local.sync(style_plan.prompt, revision)
+            return style_plan, None
+        command = utterance.strip().strip("。！？!?")
+        controls = {
+            "撤销": "undo",
+            "撤销上一步": "undo",
+            "重置": "reset",
+            "清空画布": "reset",
+        }
+        if command in controls:
+            return ScenePlan(
+                revision, controls[command], current_prompt, "", source="local_fast"
+            ), None
+        colors = "|".join(sorted(COLORS, key=len, reverse=True))
+        if current_prompt and re.fullmatch(
+            rf"(?:把)?(?:天空|背景|汽车|机器人)(?:改成|换成)(?:{colors})", command
+        ):
+            self.local.sync(current_prompt, revision - 1)
+            return self.local.add(command, revision), None
         local_plan = self.local.add(utterance, revision)
         try:
-            cloud_plan = await self.cloud.plan(
-                current_prompt, recent_prompts, utterance, revision
+            cloud_plan = await asyncio.wait_for(
+                self.cloud.plan(current_prompt, recent_prompts, utterance, revision),
+                timeout=self.cloud.timeout,
             )
             if cloud_plan.operation in {"generate", "edit"}:
                 self.local.sync(cloud_plan.prompt, revision)
             return cloud_plan, None
-        except PlannerError as exc:
-            return local_plan, str(exc)
+        except (PlannerError, asyncio.TimeoutError) as exc:  # noqa: UP041 - Python 3.10 mock tests
+            return local_plan, str(exc) or "cloud planning exceeded total timeout"

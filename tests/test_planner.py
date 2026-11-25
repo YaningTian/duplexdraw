@@ -13,6 +13,47 @@ from app.planner import (
 
 
 class PlannerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_spoken_anime_edit_preserves_scene_and_removes_realism(self):
+        planner = HybridScenePlanner()
+        scene = "雨后深夜的东京街头，写实电影感风格：有撑着伞的路人，孤独又浪漫，写实摄影质感"
+        plan, warning = await planner.plan(
+            scene, [], "嗯，改成动漫版本的改成动漫版本的", 8
+        )
+        self.assertEqual(plan.operation, "edit")
+        self.assertEqual(plan.source, "local_fast")
+        self.assertIsNone(warning)
+        for text in ("东京街头", "撑着伞", "孤独又浪漫", "日式动漫风格"):
+            self.assertIn(text, plan.prompt)
+        self.assertNotIn("写实", plan.prompt)
+        self.assertNotIn("摄影质感", plan.prompt)
+        repeated, _ = await planner.plan(plan.prompt, [], "改成动漫版本的", 9)
+        self.assertEqual(repeated.operation, "noop")
+
+    async def test_cloud_has_total_deadline_and_local_fallback(self):
+        import asyncio
+
+        planner = HybridScenePlanner()
+        planner.cloud.timeout = 0.01
+
+        async def slow(*_args):
+            await asyncio.sleep(1)
+
+        planner.cloud.plan = slow
+        plan, warning = await planner.plan("", [], "画一只猫", 1)
+        self.assertEqual(plan.source, "local_fallback")
+        self.assertIn("timeout", warning)
+
+    async def test_explicit_controls_skip_cloud(self):
+        planner = HybridScenePlanner()
+
+        async def forbidden(*_args):
+            self.fail("explicit controls should not call cloud")
+
+        planner.cloud.plan = forbidden
+        plan, warning = await planner.plan("一只猫", [], "撤销上一步", 2)
+        self.assertEqual(plan.operation, "undo")
+        self.assertIsNone(warning)
+
     async def test_unconfigured_cloud_falls_back_locally(self):
         planner = HybridScenePlanner()
         plan, warning = await planner.plan("", [], "画一只猫", 1)

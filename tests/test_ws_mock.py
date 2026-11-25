@@ -14,6 +14,78 @@ from app.server import app
 
 
 class WebSocketMockTest(unittest.TestCase):
+    def test_noop_completes_and_worker_accepts_next_instruction(self):
+        with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+            ws.receive_json()
+            ws.receive_json()
+            ws.send_json({"type": "text", "value": "画一只"})
+            for _ in range(8):
+                event = ws.receive_json()
+                if event["type"] == "noop":
+                    self.assertIn("message", event)
+                    break
+            else:
+                self.fail("missing terminal noop event")
+            ws.send_json({"type": "text", "value": "猫"})
+            for _ in range(15):
+                if ws.receive_json()["type"] == "image":
+                    break
+            else:
+                self.fail("planning worker did not process next input")
+
+    def test_v2_preview_then_final_commits_only_final(self):
+        os.environ["MOCK_RENDER_STEPS"] = "2"
+        os.environ["MOCK_RENDER_STEP_SECONDS"] = "0.001"
+        with (
+            TestClient(app) as client,
+            client.websocket_connect(
+                "/ws?protocol=2&session_id=progressive-test"
+            ) as ws,
+        ):
+            ws.receive_json()
+            ws.receive_json()
+            ws.send_json({"type": "text", "value": "画一只猫"})
+            frames = []
+            for _ in range(20):
+                event = ws.receive_json()
+                if event["type"] == "image":
+                    frames.append(event)
+                    if event["stage"] == "final":
+                        break
+            self.assertEqual([f["stage"] for f in frames], ["preview", "final"])
+            self.assertEqual(frames[0]["mime_type"], "image/webp")
+            self.assertEqual(frames[1]["mime_type"], "image/png")
+            self.assertEqual(frames[0]["revision"], frames[1]["revision"])
+            self.assertEqual(len(app.state.sessions["progressive-test"].snapshots), 1)
+
+    def test_v2_new_revision_cancels_both_stages(self):
+        os.environ["MOCK_RENDER_STEPS"] = "20"
+        os.environ["MOCK_RENDER_STEP_SECONDS"] = "0.003"
+        with (
+            TestClient(app) as client,
+            client.websocket_connect("/ws?protocol=2") as ws,
+        ):
+            ws.receive_json()
+            ws.receive_json()
+            ws.send_json({"type": "text", "value": "画一只猫坐在草地上"})
+            for _ in range(20):
+                event = ws.receive_json()
+                if event["type"] == "image" and event["stage"] == "preview":
+                    old_revision = event["revision"]
+                    break
+            else:
+                self.fail("preview missing")
+            ws.send_json({"type": "text", "value": "不对换成雪地"})
+            for _ in range(30):
+                event = ws.receive_json()
+                if event["type"] == "image":
+                    self.assertGreater(event["revision"], old_revision)
+                    if event["stage"] == "final":
+                        self.assertIn("雪地", event["prompt"])
+                        break
+            else:
+                self.fail("latest final missing")
+
     def test_text_to_mock_image(self):
         with TestClient(app) as client:
             self.assertEqual(client.get("/").status_code, 200)

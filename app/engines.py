@@ -153,6 +153,8 @@ class ImageRenderer:
         self.device = os.getenv("IMAGE_DEVICE", "cuda:0")
         self.lock = threading.Lock()
         self.counter = 0
+        self.compile_status = "disabled"
+        self._eager_transformer = None
         if not self.mock:
             import torch
 
@@ -187,6 +189,83 @@ class ImageRenderer:
                 raise ValueError(
                     f"Unknown IMAGE_BACKEND={self.backend!r}; use sd-turbo or flux2-klein"
                 )
+
+    def prepare(self) -> None:
+        """Compile only the transformer; callbacks remain outside the graph."""
+        if self.mock or self.backend != "flux2-klein":
+            return
+        import logging
+
+        import torch
+
+        mode = os.getenv("IMAGE_COMPILE", "auto")
+        if mode not in {"auto", "on", "off"}:
+            raise ValueError("IMAGE_COMPILE must be auto, on or off")
+        eligible = mode != "off" and os.getenv("FLUX_CPU_OFFLOAD", "0") == "0"
+        samples = [
+            (512, None),
+            (768, None),
+            (512, Image.new("RGB", (512, 512))),
+            (768, Image.new("RGB", (768, 768))),
+        ]
+        if eligible:
+            eager = self.pipe.transformer
+            self._eager_transformer = eager
+            try:
+                logging.getLogger("uvicorn.error").info("Measuring eager render warmup")
+                for size, ref in samples:
+                    self.render(
+                        "A blue robot in a city", ref, width=size, height=size, seed=42
+                    )
+                start = time.monotonic()
+                for size, ref in samples:
+                    self.render(
+                        "A blue robot in a city", ref, width=size, height=size, seed=42
+                    )
+                eager_seconds = time.monotonic() - start
+                logging.getLogger("uvicorn.error").info(
+                    "Compiling and warming transformer"
+                )
+                self.pipe.transformer = torch.compile(
+                    eager, mode="reduce-overhead", fullgraph=False
+                )
+                for size, ref in samples:
+                    self.render(
+                        "A blue robot in a city", ref, width=size, height=size, seed=42
+                    )
+                start = time.monotonic()
+                for size, ref in samples:
+                    self.render(
+                        "A blue robot in a city", ref, width=size, height=size, seed=42
+                    )
+                compiled_seconds = time.monotonic() - start
+                if mode == "auto" and compiled_seconds >= eager_seconds:
+                    self.pipe.transformer = eager
+                    self.compile_status = "eager: compilation did not improve warmup"
+                else:
+                    self.compile_status = "compiled"
+            except Exception as exc:  # noqa: BLE001 - optional compiler boundary
+                self.pipe.transformer = eager
+                self.compile_status = f"eager fallback: {type(exc).__name__}"
+                self.recover_from_oom()
+                logging.getLogger("uvicorn.error").warning(
+                    "Compilation fallback: %s", self.compile_status
+                )
+        elif os.getenv("IMAGE_WARMUP", "1") == "1":
+            for size, ref in samples:
+                self.render(
+                    "A blue robot in a city", ref, width=size, height=size, seed=42
+                )
+
+    def disable_compile(self) -> bool:
+        if (
+            self._eager_transformer is None
+            or self.pipe.transformer is self._eager_transformer
+        ):
+            return False
+        self.pipe.transformer = self._eager_transformer
+        self.compile_status = "eager fallback: runtime error"
+        return True
 
     def render(
         self,
@@ -295,4 +374,12 @@ class ImageRenderer:
 def image_to_png_bytes(img: Image.Image) -> bytes:
     output = io.BytesIO()
     img.save(output, format="PNG")
+    return output.getvalue()
+
+
+def image_to_bytes(img: Image.Image, preview: bool = False) -> bytes:
+    if not preview:
+        return image_to_png_bytes(img)
+    output = io.BytesIO()
+    img.save(output, format="WEBP", quality=80, method=2)
     return output.getvalue()

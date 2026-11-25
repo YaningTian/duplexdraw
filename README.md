@@ -1,6 +1,25 @@
 # DuplexDraw v2 — 全双工语音生图
 
-当前基线版本：2.0.0。版本能力与验证边界见 [CHANGELOG.md](CHANGELOG.md)。
+当前快照版本：2.1.1。包含生图加速及口语风格、noop、云端超时修复。版本能力与验证边界见 [CHANGELOG.md](CHANGELOG.md)。
+
+实测首帧收益、最终图代价和复现命令见 [PERFORMANCE.md](PERFORMANCE.md)。
+
+速度优化默认启用：新网页先接收 512 预览，再接收 768 最终图。预览不进入撤销历史；两阶段均保持 4 步，最终编辑使用同一张正式参考图。总 GPU 工作量会增加，可设置 `PROGRESSIVE_RENDER=0` 关闭预览。
+
+`IMAGE_COMPILE=auto` 会在启动期间尝试编译 Transformer，预热并比较普通/编译路径耗时，无收益时回退。首次编译可能较慢；`IMAGE_COMPILE=off` 可禁用，`IMAGE_WARMUP=0` 可同时禁用普通预热。状态接口包含 `compile_status`。建议固定模型、尺寸和提示词长度以减少重新编译。
+
+新网页通过 `?protocol=2` 协商 `stage`、`mime_type`、`image_base64` 图片字段，旧客户端仍使用 `png_base64`。指标新增 `encode_ms`；端到端时间包含编码，不含网络传输和浏览器解码。
+
+在已有 Conda 环境中启动优化版（不覆盖现有 `.env`）：
+
+```bash
+conda activate duplexdraw
+MOCK_MODE=0 IMAGE_DEVICE=cuda:1 FLUX_CPU_OFFLOAD=0 PORT=8768 \
+  PROGRESSIVE_RENDER=1 IMAGE_COMPILE=auto \
+  PYTHON_BIN="$(command -v python)" bash scripts/run_local.sh
+```
+
+运行真实 GPU 对照测试：`MOCK_MODE=0 IMAGE_DEVICE=cuda:1 IMAGE_COMPILE=off python -m scripts.benchmark_render --count 20`；编译对照增加 `IMAGE_COMPILE=auto` 与 `--prepare`。测试每种尺寸及生成/编辑各 20 次；先查看 GPU 使用情况再运行。
 
 DuplexDraw 在持续收音的同时进行中文流式识别、场景理解和图片生成。用户重新开口或发出新指令后，正在执行的 FLUX.2 任务会在当前扩散步骤结束时取消；只有最新版本能够更新画布。
 

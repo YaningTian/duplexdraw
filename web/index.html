@@ -34,7 +34,8 @@ let sessionId=localStorage.getItem(sidKey)||((crypto.randomUUID&&crypto.randomUU
 localStorage.setItem(sidKey,sessionId);
 let ws,ctx,stream,worklet,muteGain,recording=false,retry=1000,pingTimer;
 function setStatus(text,live=false){$('status').textContent=text;$('status').className='badge'+(live?' live':'')}
-function socketUrl(){const scheme=location.protocol==='https:'?'wss':'ws';return `${scheme}://${location.host}/ws?session_id=${encodeURIComponent(sessionId)}`}
+let displayedRevision=-1,displayedFinal=false;
+function socketUrl(){const scheme=location.protocol==='https:'?'wss':'ws';return `${scheme}://${location.host}/ws?protocol=2&session_id=${encodeURIComponent(sessionId)}`}
 function sendJson(payload){if(ws&&ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify(payload))}
 function connect(){clearInterval(pingTimer);setStatus('连接中');ws=new WebSocket(socketUrl());ws.binaryType='arraybuffer';
  ws.onopen=()=>{retry=1000;setStatus('已连接',true);$('start').disabled=false;pingTimer=setInterval(()=>sendJson({type:'ping'}),20000)};
@@ -49,10 +50,11 @@ function handle(m){
  if(m.type==='transcript')$('transcript').textContent=m.text||'（尚无文字）';
  if(m.type==='utterance')$('stats').textContent=`已提交语义：${m.reason}`;
  if(m.type==='planning'){$('stats').textContent=`正在理解版本 ${m.revision}…`;setStatus('正在理解指令',true)}
+ if(m.type==='noop'){$('stats').textContent=m.message||'本次指令未产生场景变化；可继续补充描述';setStatus(recording?'持续聆听中':'等待下一条指令',true)}
  if(m.type==='scheduled'){$('prompt').textContent=m.prompt;$('stats').textContent=`已排队 ${m.operation} · 版本 ${m.revision} · ${m.source}`}
- if(m.type==='working'){setStatus('正在生成（仍可继续讲话）',true);$('stats').textContent=`正在生成版本 ${m.revision}…`}
+ if(m.type==='working'){setStatus(m.stage==='preview'?'正在生成快速预览':'正在生成最终画面（仍可继续讲话）',true);$('stats').textContent=`正在生成版本 ${m.revision} · ${m.stage==='preview'?'预览':'最终图'}…`}
  if(m.type==='cancelled'){setStatus('旧生成已取消，等待最新指令',true);$('stats').textContent=`已抢占版本 ${m.revision}`}
- if(m.type==='image'){$('image').src='data:image/png;base64,'+m.png_base64;$('prompt').textContent=m.prompt||'—';$('stats').textContent=`版本 ${m.revision}${m.restored?' · 已恢复':' · '+metrics(m)}`;setStatus(recording?'持续聆听中':'画面已更新',true)}
+ if(m.type==='image'){if(!m.restored&&(m.revision<displayedRevision||(m.revision===displayedRevision&&displayedFinal&&m.stage==='preview')))return;displayedRevision=m.revision;displayedFinal=m.stage!=='preview';$('image').src=`data:${m.mime_type||'image/png'};base64,${m.image_base64||m.png_base64}`;$('prompt').textContent=m.prompt||'—';$('stats').textContent=`版本 ${m.revision} · ${metrics(m)}`;setStatus(m.stage==='preview'?'预览，正在完善':(recording?'持续聆听中':'画面已更新'),true)}
  if(m.type==='reset_done'){$('transcript').textContent='（尚无文字）';$('prompt').textContent='—';$('image').removeAttribute('src');$('stats').textContent=m.reason==='undo'?'已撤销至空画布':'已重置'}
  if(m.type==='warning'){$('stats').textContent='提示：'+m.message;console.warn(m.message)}
  if(m.type==='error'){$('stats').textContent='错误：'+m.message;setStatus('发生错误');console.error(m.message)}

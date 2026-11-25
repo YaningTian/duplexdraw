@@ -26,6 +26,7 @@ from .engines import (
     ImageRenderer,
     RenderCancelled,
     StreamingASR,
+    image_to_bytes,
     image_to_png_bytes,
     is_oom_error,
 )
@@ -35,8 +36,9 @@ WEB = Path(__file__).resolve().parent.parent / "web"
 SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
 
 
-def _png_base64(image) -> str:
-    return base64.b64encode(image_to_png_bytes(image)).decode("ascii")
+async def _png_base64(image) -> str:
+    data = await asyncio.to_thread(image_to_png_bytes, image)
+    return base64.b64encode(data).decode("ascii")
 
 
 @dataclass
@@ -124,6 +126,7 @@ async def lifespan(app: FastAPI):
     app.state.sessions: dict[str, SessionState] = {}
     app.state.asr = await asyncio.to_thread(StreamingASR)
     app.state.renderer = await asyncio.to_thread(ImageRenderer)
+    await asyncio.to_thread(app.state.renderer.prepare)
     ttl = float(os.getenv("SESSION_TTL_SECONDS", "1800"))
 
     async def reap_sessions() -> None:
@@ -146,7 +149,7 @@ async def lifespan(app: FastAPI):
         await asyncio.gather(reaper, return_exceptions=True)
 
 
-app = FastAPI(title="DuplexDraw", version="2.0", lifespan=lifespan)
+app = FastAPI(title="DuplexDraw", version="2.1.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=WEB), name="static")
 
 
@@ -172,6 +175,7 @@ async def status():
         "mock": renderer.mock,
         "image_backend": renderer.backend,
         "image_device": renderer.device,
+        "compile_status": renderer.compile_status,
         "active_sessions": len(app.state.sessions),
         "uptime_seconds": round(time.time() - app.state.started_at),
         "metrics": dict(app.state.metrics),
@@ -225,8 +229,11 @@ async def ws_endpoint(ws: WebSocket):
     warned_planner = False
     semantic_generation = 0
     audio_started = False
+    speaking = False
+    protocol_v2 = ws.query_params.get("protocol") == "2"
+    progressive = protocol_v2 and os.getenv("PROGRESSIVE_RENDER", "1") == "1"
     max_pending = float(os.getenv("MAX_PENDING_MS", "2000")) / 1000
-    render_debounce = float(os.getenv("RENDER_DEBOUNCE_MS", "150")) / 1000
+    render_debounce = float(os.getenv("RENDER_DEBOUNCE_MS", "50")) / 1000
 
     async def send(payload: dict) -> None:
         if closed or not owns_session():
@@ -289,7 +296,7 @@ async def ws_endpoint(ws: WebSocket):
         await commit_pending(reason)
 
     async def audio_loop() -> None:
-        nonlocal asr
+        nonlocal asr, speaking
         while True:
             kind, payload = await audio_queue.get()
             if kind == "stop":
@@ -298,6 +305,7 @@ async def ws_endpoint(ws: WebSocket):
                 return
             if kind == "flush":
                 await flush_asr("flush")
+                speaking = False
                 continue
             pcm16 = resampler.process(payload)
             if not pcm16:
@@ -309,11 +317,13 @@ async def ws_endpoint(ws: WebSocket):
             await accept_asr(results)
             for signal in vad.feed(pcm16):
                 if signal.kind == "speech_start":
+                    speaking = True
                     interrupted = cancel_render()
                     await send(
                         {"type": "speech_start", "interrupted_render": interrupted}
                     )
                 elif signal.kind == "speech_end":
+                    speaking = False
                     await send({"type": "speech_end"})
                     await flush_asr("silence")
 
@@ -339,7 +349,7 @@ async def ws_endpoint(ws: WebSocket):
                 "type": "image",
                 "revision": snapshot.revision,
                 "prompt": snapshot.prompt,
-                "png_base64": _png_base64(snapshot.image),
+                "png_base64": await _png_base64(snapshot.image),
                 "restored": True,
                 "queue_ms": 0,
                 "render_ms": 0,
@@ -385,17 +395,30 @@ async def ws_endpoint(ws: WebSocket):
             if not owns_session():
                 return
             planning_epoch = session.epoch
+            prior_pending = session.pending_revision
             session.revision += 1
             revision = session.revision
             session.pending_revision = revision
             planning_started = time.monotonic()
             await send({"type": "planning", "revision": revision, "text": utterance})
-            plan, warning = await session.planner.plan(
-                session.current_prompt,
-                [snapshot.prompt for snapshot in session.snapshots],
-                utterance,
-                revision,
-            )
+            try:
+                plan, warning = await session.planner.plan(
+                    session.current_prompt,
+                    [snapshot.prompt for snapshot in session.snapshots],
+                    utterance,
+                    revision,
+                )
+            except Exception as exc:  # noqa: BLE001 - keep planning worker alive
+                if session.pending_revision == revision:
+                    session.pending_revision = None
+                await send(
+                    {
+                        "type": "error",
+                        "revision": revision,
+                        "message": f"场景理解失败，可继续输入：{type(exc).__name__}",
+                    }
+                )
+                continue
             if not owns_session():
                 return
             planning_ms = round((time.monotonic() - planning_started) * 1000)
@@ -409,13 +432,19 @@ async def ws_endpoint(ws: WebSocket):
             if plan is None or plan.operation == "noop":
                 if session.pending_revision == revision:
                     session.pending_revision = None
-                await send({"type": "noop", "revision": revision})
+                await send(
+                    {
+                        "type": "noop",
+                        "revision": revision,
+                        "message": "本次指令未产生场景变化或尚未完整，请继续补充描述",
+                    }
+                )
                 continue
             if planning_epoch != session.epoch:
                 continue
             if plan.operation in {"reset", "undo"}:
                 if session.pending_revision == revision:
-                    session.pending_revision = None
+                    session.pending_revision = prior_pending
                 await apply_control(plan.operation)
                 continue
             if generation != semantic_generation:
@@ -456,12 +485,10 @@ async def ws_endpoint(ws: WebSocket):
         while True:
             await wake_render.wait()
             wake_render.clear()
-            if not owns_session():
-                return
             if render_debounce:
                 await asyncio.sleep(render_debounce)
             item = latest
-            if item is None:
+            if item is None or not owns_session():
                 continue
             job_epoch, plan, enqueued_at, utterance_started, planning_ms = item
             if plan.revision == last_attempted_revision:
@@ -470,43 +497,123 @@ async def ws_endpoint(ws: WebSocket):
             token = threading.Event()
             current_cancel = token
             session.render_cancel = token
-            started_at = time.monotonic()
-            await send(
-                {"type": "working", "revision": plan.revision, "prompt": plan.prompt}
-            )
+            # Capture the formal reference once for both stages.
+            reference = session.previous_img if plan.operation == "edit" else None
+
+            def valid(token=token, item=item, job_epoch=job_epoch) -> bool:
+                return (
+                    owns_session()
+                    and not token.is_set()
+                    and latest is item
+                    and session.epoch == job_epoch
+                )
+
             try:
-                try:
-                    image = await asyncio.to_thread(
-                        renderer.render,
-                        plan.render_prompt,
-                        session.previous_img if plan.operation == "edit" else None,
-                        token,
-                        None,
-                        None,
-                        session.seed,
+                for stage in ["preview", "final"] if progressive else ["final"]:
+                    if stage == "final" and progressive:
+                        # No final rendering while speaking or while newer semantics
+                        # are pending. A new utterance cancels this candidate.
+                        while speaking or pending_parts or not semantic_queue.empty():
+                            if not valid():
+                                raise RenderCancelled("new speech or scene")
+                            await asyncio.sleep(0.02)
+                    if not valid():
+                        raise RenderCancelled("superseded")
+                    size = (
+                        512
+                        if stage == "preview"
+                        else int(os.getenv("IMAGE_WIDTH", "768"))
                     )
-                except Exception as exc:
-                    if isinstance(exc, RenderCancelled):
-                        raise
-                    if not is_oom_error(exc) or token.is_set():
-                        raise
-                    renderer.recover_from_oom()
+                    height = (
+                        512
+                        if stage == "preview"
+                        else int(os.getenv("IMAGE_HEIGHT", "768"))
+                    )
+                    started_at = time.monotonic()
                     await send(
-                        {"type": "warning", "message": "GPU OOM，自动降为 512×512 重试"}
+                        {
+                            "type": "working",
+                            "revision": plan.revision,
+                            "stage": stage,
+                            "prompt": plan.prompt,
+                        }
                     )
-                    image = await asyncio.to_thread(
-                        renderer.render,
-                        plan.render_prompt,
-                        session.previous_img if plan.operation == "edit" else None,
-                        token,
-                        512,
-                        512,
-                        session.seed,
+                    try:
+                        image = await asyncio.to_thread(
+                            renderer.render,
+                            plan.render_prompt,
+                            reference,
+                            token,
+                            size,
+                            height,
+                            session.seed,
+                        )
+                    except RenderCancelled:
+                        raise
+                    except Exception as exc:
+                        if token.is_set():
+                            raise RenderCancelled("superseded") from exc
+                        if is_oom_error(exc):
+                            renderer.recover_from_oom()
+                            size = height = 512
+                        elif not renderer.mock and renderer.disable_compile():
+                            pass
+                        else:
+                            raise
+                        image = await asyncio.to_thread(
+                            renderer.render,
+                            plan.render_prompt,
+                            reference,
+                            token,
+                            size,
+                            height,
+                            session.seed,
+                        )
+                    render_ms = round((time.monotonic() - started_at) * 1000)
+                    if not valid():
+                        raise RenderCancelled("superseded before encoding")
+                    encode_started = time.monotonic()
+                    encoded = await asyncio.to_thread(
+                        image_to_bytes, image, stage == "preview"
                     )
+                    data = base64.b64encode(encoded).decode("ascii")
+                    if not valid():
+                        raise RenderCancelled("superseded during encoding")
+                    payload = {
+                        "type": "image",
+                        "revision": plan.revision,
+                        "stage": stage,
+                        "prompt": plan.prompt,
+                        "source": plan.source,
+                        "queue_ms": round((started_at - enqueued_at) * 1000),
+                        "planning_ms": planning_ms,
+                        "render_ms": render_ms,
+                        "encode_ms": round((time.monotonic() - encode_started) * 1000),
+                        "end_to_end_ms": round(
+                            (time.monotonic() - utterance_started) * 1000
+                        ),
+                    }
+                    if protocol_v2:
+                        payload.update(
+                            image_base64=data,
+                            mime_type=(
+                                "image/webp" if stage == "preview" else "image/png"
+                            ),
+                        )
+                    else:
+                        payload["png_base64"] = data
+                    if stage == "final":
+                        session.previous_img = image
+                        session.pending_revision = None
+                        session.snapshots.append(
+                            Snapshot(plan.revision, plan.prompt, image)
+                        )
+                        session.snapshots[:] = session.snapshots[-10:]
+                        session.touch()
+                        app.state.metrics["generated"] += 1
+                    await send(payload)
             except RenderCancelled:
                 app.state.metrics["cancelled"] += 1
-                if session.pending_revision == plan.revision:
-                    session.pending_revision = None
                 await send(
                     {
                         "type": "cancelled",
@@ -514,57 +621,21 @@ async def ws_endpoint(ws: WebSocket):
                         "reason": "superseded",
                     }
                 )
-                continue
-            except Exception as exc:  # noqa: BLE001 - inference boundary reports recoverable errors
+            except Exception as exc:  # noqa: BLE001 - model boundary
                 app.state.metrics["failed"] += 1
-                if session.pending_revision == plan.revision:
-                    session.pending_revision = None
                 await send(
                     {
                         "type": "error",
                         "message": f"render error: {type(exc).__name__}: {exc}",
                     }
                 )
-                continue
             finally:
+                if session.pending_revision == plan.revision:
+                    session.pending_revision = None
                 if current_cancel is token:
                     current_cancel = None
                 if session.render_cancel is token:
                     session.render_cancel = None
-
-            if token.is_set() or latest is None:
-                if session.pending_revision == plan.revision:
-                    session.pending_revision = None
-                continue
-            if (latest[0], latest[1].revision) != (
-                job_epoch,
-                plan.revision,
-            ) or session.epoch != job_epoch:
-                app.state.metrics["cancelled"] += 1
-                if session.pending_revision == plan.revision:
-                    session.pending_revision = None
-                continue
-            session.previous_img = image
-            if session.pending_revision == plan.revision:
-                session.pending_revision = None
-            session.snapshots.append(Snapshot(plan.revision, plan.prompt, image))
-            session.snapshots[:] = session.snapshots[-10:]
-            session.touch()
-            app.state.metrics["generated"] += 1
-            completed_at = time.monotonic()
-            await send(
-                {
-                    "type": "image",
-                    "revision": plan.revision,
-                    "prompt": plan.prompt,
-                    "png_base64": _png_base64(image),
-                    "source": plan.source,
-                    "queue_ms": round((started_at - enqueued_at) * 1000),
-                    "render_ms": round((completed_at - started_at) * 1000),
-                    "planning_ms": planning_ms,
-                    "end_to_end_ms": round((completed_at - utterance_started) * 1000),
-                }
-            )
 
     tasks = [
         asyncio.create_task(audio_loop()),
@@ -591,7 +662,7 @@ async def ws_endpoint(ws: WebSocket):
         "revision": session.revision,
     }
     if session.previous_img is not None:
-        state_payload["png_base64"] = _png_base64(session.previous_img)
+        state_payload["png_base64"] = await _png_base64(session.previous_img)
     await send(state_payload)
 
     try:
