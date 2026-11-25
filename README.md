@@ -1,125 +1,133 @@
-# DuplexDraw Starter — Speech → Streaming ASR → Text → Image
+# DuplexDraw v2 — 全双工语音生图
 
-A **modifiable research prototype**, not an end-to-end trained model or a production service.
-Chinese speech (16-kHz PCM) enters a websocket. FunASR emits text every ~600ms of audio; a replaceable scene controller coalesces updates. A dedicated rendering task generates an image with SD-Turbo. Listening continues while GPU rendering happens. Old GPU render **results are dropped**, but **GPU execution is not interrupted**.
+当前基线版本：2.0.0。版本能力与验证边界见 [CHANGELOG.md](CHANGELOG.md)。
 
-## Project layout
+DuplexDraw 在持续收音的同时进行中文流式识别、场景理解和图片生成。用户重新开口或发出新指令后，正在执行的 FLUX.2 任务会在当前扩散步骤结束时取消；只有最新版本能够更新画布。
 
-- `app/control.py`: scene state, semantic triggers, action labels
-- `app/engines.py`: FunASR 600ms chunking + Diffusers renderer; mock mode
-- `app/server.py`: FastAPI websocket, newest-revision-wins scheduler
-- `web/`: browser UI, microphone AudioWorklet, 16k PCM streaming
-- `tests/`: dependency-free controller tests
-- `scripts/download_models.sh`: network-aware, retryable Hugging Face downloads
-- `scripts/start_download_tmux.sh`: detached tmux launcher with logging
+## 核心能力
 
-## 1. Smoke test without GPU (recommended first)
+- 浏览器上传原始采样率的 `s16le` PCM，服务端有状态重采样到 16kHz。
+- WebRTC VAD 自动检测讲话开始和约 600ms 静音，并在连续讲话约 2 秒时提交中间语义。
+- FunASR 支持增量或重复累积假设，自动去重。
+- OpenAI 兼容 LLM 输出结构化场景计划；无密钥、超时或输出异常时自动使用本地控制器。
+- FLUX.2-klein-4B 同时承担初次生成和参考图编辑，支持逐扩散步骤取消。
+- latest-wins 调度、OOM 自动降为 512×512 重试、撤销、重置和 30 分钟内存会话恢复。
+- `/healthz`、`/api/status` 和 WebSocket 图片事件提供运行状态及端到端耗时。
 
-```bash
-# Run in the project's root directory.
-conda env create -f environment.yml
-conda activate duplexdraw
-python -m pip install fastapi 'uvicorn[standard]' pillow
-MOCK_MODE=1 uvicorn app.server:app --host 127.0.0.1 --port 8000
-```
+## 目录
 
-Open `http://localhost:8000`. Use **文本注入测试** to send, separately:
-`画一只猫` → `坐在草地上` → `不对换成雪地` → `天空改成粉色`.
-Mock mode tests WebSocket, coalescing, state, and rendering/display flow only. **It does NOT recognize microphone audio**.
+- `app/audio.py`：重采样、VAD 和话语边界
+- `app/planner.py`：云端结构化场景规划与本地降级
+- `app/engines.py`：流式 ASR、假设去重和可取消图像推理
+- `app/server.py`：全双工 WebSocket、会话、调度和指标
+- `web/`：麦克风、重连恢复、状态与延迟界面
+- `tests/`：控制器、音频、规划器、取消和恢复测试
 
-## 2. Install actual models (Linux + NVIDIA CUDA)
-
-Activate the same Conda environment first (`conda activate duplexdraw`).
-Install a CUDA-enabled PyTorch build compatible with your NVIDIA driver using the
-[current official PyTorch selector](https://pytorch.org/get-started/locally/).
-For example, the command on the PyTorch website may use pip *inside* this Conda environment.
-Do not blindly install a fixed CUDA build: choose a build supported by your driver.
-
-Then install the remaining dependencies:
+## 1. Mock 模式验证
 
 ```bash
-conda activate duplexdraw
-python -m pip install -r requirements.txt
-# Install tmux once (choose an available option):
-# conda install -c conda-forge tmux
-# sudo apt-get install tmux
-bash scripts/start_download_tmux.sh
-# Observe: tmux attach -t duplexdraw-models
-# Detach without stopping downloads: Ctrl+B, then D
-# Logs: tail -f download_models.log
-# ASR can use CPU to leave GPU RAM for text-to-image
-MOCK_MODE=0 ASR_DEVICE=cpu EDIT_MODE=txt2img \
-  uvicorn app.server:app --host 127.0.0.1 --port 8000
+cd /home/yaningtian/duplexdraw/duplexdraw-starter
+python3 -m venv .venv
+.venv/bin/python -m pip install fastapi 'uvicorn[standard]' httpx pillow numpy soxr webrtcvad-wheels
+cp .env.example .env
+# 保持 MOCK_MODE=1
+PYTHON_BIN=.venv/bin/python bash scripts/run_local.sh
 ```
 
-The above script downloads into `/disk/yaningtian/models/` by default, continuing automatically after network interruptions. It retries every 30 seconds, including if a download fails. You can override the directory by setting `MODELS_DIR`. **Permanent authorization or model access failures also cause retries**, so inspect the log if the same error repeats. Download completion is recorded in `download_models.log` after the tmux session exits. To force the application to load those files, set:
+打开 `http://127.0.0.1:8000`。Mock 模式可测试文本场景规划、排队、抢占、撤销、恢复和页面显示，但不会识别麦克风语音。
+
+运行回归测试：
 
 ```bash
-ASR_MODEL=/disk/yaningtian/models/paraformer-zh-streaming IMAGE_MODEL=/disk/yaningtian/models/sd-turbo \
-  MOCK_MODE=0 ASR_DEVICE=cpu uvicorn app.server:app --host 127.0.0.1 --port 8000
+.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python -m compileall -q app tests
 ```
 
-Depending on FunASR model registration and installed release, direct local Hugging Face path can need `hub="hf"` adjustment. If this fails, use public model IDs and their standard cache instead. First startup performs model loading and may access network.
+## 2. 真实模型运行
 
-### Optional img2img
+服务器已有默认模型目录：
+
+- `/disk/yaningtian/models/paraformer-zh-streaming`
+- `/disk/yaningtian/models/flux2-klein-4b`
+
+FLUX.2 所需的当前 Diffusers 版本要求 Python 3.11。先创建独立环境，并根据 NVIDIA 驱动安装兼容的 CUDA PyTorch，再安装项目依赖：
 
 ```bash
-MOCK_MODE=0 EDIT_MODE=img2img ASR_DEVICE=cpu uvicorn app.server:app --host 127.0.0.1 --port 8000
+UV_PYTHON_INSTALL_DIR=/disk/yaningtian/uv-python uv python install 3.11
+UV_PYTHON_INSTALL_DIR=/disk/yaningtian/uv-python uv venv --python 3.11 /disk/yaningtian/envs/duplexdraw-v2-py311
+# 按 https://pytorch.org/get-started/locally/ 安装兼容的 CUDA torch
+uv pip install --python /disk/yaningtian/envs/duplexdraw-v2-py311/bin/python torch
+uv pip install --python /disk/yaningtian/envs/duplexdraw-v2-py311/bin/python -r requirements.txt
+cp .env.example .env
 ```
 
-This reuses the prior displayed image as an Img2Img starting point (`steps=2, strength=0.5`), which may improve visual persistence but is not true localized editing. It can also leave remnants of objects the user wanted removed.
+将 `.env` 至少修改为：
 
-### System interface
+```dotenv
+MOCK_MODE=0
+ASR_DEVICE=cpu
+ASR_MODEL=/disk/yaningtian/models/paraformer-zh-streaming
+IMAGE_BACKEND=flux2-klein
+IMAGE_MODEL=/disk/yaningtian/models/flux2-klein-4b
+IMAGE_DEVICE=cuda:0
+EDIT_MODE=img2img
+FLUX_CPU_OFFLOAD=0
+```
 
-WebSocket: `/ws`; browser transmits raw `s16le` mono 16kHz binary buffers.
-Text commands:
+选择一张空闲 GPU，并启动：
+
+```bash
+PYTHON_BIN=/disk/yaningtian/envs/duplexdraw-v2-py311/bin/python bash scripts/run_local.sh
+```
+
+`FLUX_CPU_OFFLOAD=0` 适合 24GB RTX 4090，响应更快；显存不足时可改为 `1`，但推理速度会明显降低。
+
+## 3. 云端场景规划
+
+服务端使用 OpenAI 兼容的 `/chat/completions` 和 JSON Schema。密钥只通过环境变量读取：
+
+```dotenv
+SCENE_LLM_BASE_URL=https://your-provider.example/v1
+SCENE_LLM_API_KEY=replace-me
+SCENE_LLM_MODEL=your-model-name
+SCENE_LLM_TIMEOUT_SECONDS=3
+```
+
+不要提交 `.env`。配置缺失或云端失败不会阻断系统，页面会提示已切换到本地规则控制器。
+
+## 4. WebSocket 协议
+
+连接：`/ws?session_id=<8-80位字母数字_-标识>`。浏览器将 session ID 保存到 `localStorage`，刷新后恢复最近画布和上下文。
+
+客户端消息：
 
 ```json
-{"type":"text","value":"画一只猫"}
+{"type":"audio_config","sample_rate":48000,"format":"s16le","channels":1}
+{"type":"text","value":"把天空改成粉色"}
 {"type":"flush"}
+{"type":"undo"}
 {"type":"reset"}
+{"type":"ping"}
 ```
 
-Server events: `ready`, `transcript`, `scheduled`, `working`, `image`, `error`, `reset_done`. Image event contains base64 PNG and queue/render timing. ASR results are **incremental chunks**, not full transcript replacements.
+`audio_config` 后发送单声道原始 `s16le` 二进制帧；未发送配置的旧客户端默认按 16kHz 处理。
 
-## 3. Key limitations / research next steps
+主要服务端事件：`ready`、`session_state`、`speech_start`、`speech_end`、`transcript`、`utterance`、`planning`、`scheduled`、`working`、`cancelled`、`image`、`warning`、`error`。
 
-1. **Controller quality**: rule-based Chinese slots cover a small demo vocabulary. Replace `SceneController` with structured intent slots, scene graph, or trained WAIT/GENERATE/UPDATE/CANCEL policy. Current system can produce unnecessary updates and misses many corrections.
-2. **Cancellation**: the latest-wins policy drops stale **finished results**, but Diffusers is already running on GPU. Add step-level cancellation (pipeline callback) or rapid latent reuse; measure actual saved GPU time.
-3. **Visual consistency**: plain txt2img redraws; optional img2img keeps more structure but is not instruction-following object-level editing. Add SemanticDraw/region-aware editors.
-4. **Resource contention**: `ASR_DEVICE=cpu` is preferred on a single GPU; on-device and distributed layouts need measurement.
-5. **Latency**: 600ms refers to input *audio chunk size*, not guaranteed end-to-end word or image latency. Measure mic timestamp → stable text → instruction decision → rendered image.
-6. **Single-user**: built for local development. Shared rendering lock, websocket authentication, throughput, request limits, persistent logging, and proper GPU-worker isolation are not production-ready.
-7. **Audio**: browser uses simple linear interpolation resampling, not a production-grade DSP library. Add proper resampler, echo/VAD and timestamping for publication-quality results.
-8. **No results guaranteed**: CUDA libraries, system versions and weights not downloaded or tested in this environment; test on your target machine.
+`image` 包含 `planning_ms`、`queue_ms`、`render_ms` 和 `end_to_end_ms`。
 
-## Conda environment management
+## 5. 配置摘要
 
-```bash
-conda activate duplexdraw                 # enter environment
-conda deactivate                         # leave environment
-conda env list                           # list environments
-conda env remove -n duplexdraw          # remove environment when no longer needed
-```
+| 变量 | 默认值 | 作用 |
+|---|---:|---|
+| `SPEECH_END_MS` | `600` | 静音多久判定话语结束 |
+| `MAX_PENDING_MS` | `2000` | 连续讲话最长语义提交间隔 |
+| `RENDER_DEBOUNCE_MS` | `150` | 开始 GPU 任务前合并突发更新 |
+| `SESSION_TTL_SECONDS` | `1800` | 断线会话内存保留时间 |
+| `IMAGE_WIDTH/HEIGHT` | `768` | 默认输出尺寸 |
+| `IMAGE_STEPS` | `4` | FLUX.2 推理步数 |
+| `ASR_OUTPUT_MODE` | `auto` | `auto`、`delta` 或 `cumulative` |
 
-The bundled `environment.yml` installs Python 3.11 and pip only. This is deliberate:
-CUDA-enabled PyTorch should be installed for the target driver/GPU before
-`requirements.txt`, rather than relying on a potentially incompatible generic build.
-For macOS/CPU-only development, use mock mode; GPU image generation instructions here
-assume an NVIDIA Linux setup.
+## 当前边界
 
-## 4. Testing
-
-```bash
-python -m unittest discover -s tests -v
-python -m compileall -q app
-```
-
-## 5. Models and licensing
-
-- ASR: https://huggingface.co/funasr/paraformer-zh-streaming ; code https://github.com/modelscope/FunASR
-- T2I: https://huggingface.co/stabilityai/sd-turbo ; code https://github.com/huggingface/diffusers
-- Alternative T2I: https://huggingface.co/Tongyi-MAI/Z-Image-Turbo (large; **requires a separate rendering adapter**, not a drop-in replacement of the SD-Turbo pipeline)
-- Alternative image controller: https://github.com/ironjr/semantic-draw
-
-Review third-party model licenses and acceptable-use policies before commercial distribution. In particular, SD-Turbo is under Stability AI license terms; do not assume Apache-2.0.
+该版本面向单机单用户研究使用。会话仅保存在进程内存中，服务重启后清空；尚未提供公网鉴权、多人公平调度、数据库持久化或区域掩码级编辑。对外提供服务前必须增加 TLS、认证、限流和日志脱敏。

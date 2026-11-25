@@ -1,4 +1,4 @@
-// 100ms mono PCM snapshots; resampling is done in the browser main thread.
+// 100ms mono Float32 snapshots. The server performs stateful resampling.
 class MicCapture extends AudioWorkletProcessor {
   constructor() {
     super();

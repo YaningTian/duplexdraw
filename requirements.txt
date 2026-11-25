@@ -1,12 +1,15 @@
 # Install a CUDA-compatible torch version first. See README.
 fastapi>=0.115
 uvicorn[standard]>=0.30
+httpx>=0.27
 numpy>=1.24
 pillow>=10
+soxr>=0.5
+webrtcvad-wheels>=2.0.14
 funasr>=1.2
 modelscope
 huggingface_hub
-diffusers>=0.32
-transformers>=4.45
+diffusers @ git+https://github.com/huggingface/diffusers.git@750b3be2c0198e194c87e931a6904066de167a5f
+transformers>=4.49
 accelerate
 safetensors
