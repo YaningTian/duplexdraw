@@ -1,7 +1,9 @@
 """End-to-end WebSocket smoke test; does not download or execute models."""
 
+import asyncio
 import os
 import unittest
+from unittest.mock import patch
 
 os.environ["MOCK_MODE"] = "1"
 os.environ["RENDER_DEBOUNCE_MS"] = "5"
@@ -10,10 +12,349 @@ os.environ["MOCK_RENDER_STEP_SECONDS"] = "0.001"
 
 from fastapi.testclient import TestClient
 
-from app.server import app
+from app.audio import SpeechSignal
+from app.engines import ASRSession, FinalASRHypothesis
+from app.incremental import IncrementalPlanner
+from app.scene import local_decision
+from app.server import app, pack_audio_frame
+
+
+class AlwaysSpeechSegmenter:
+    def __init__(self, *args, **kwargs):
+        del args, kwargs
+        self.active = False
+
+    def feed(self, pcm):
+        del pcm
+        if not self.active:
+            self.active = True
+            return [SpeechSignal("speech_start")]
+        return []
+
+    def force_end(self):
+        self.active = False
+        return [SpeechSignal("speech_end")]
+
+
+def configure_audio(ws, epoch=1, sample_rate=16_000):
+    ws.send_json(
+        {
+            "type": "audio_config",
+            "audio_protocol": "ddpcm-v1",
+            "stream_epoch": epoch,
+            "sample_rate": sample_rate,
+            "format": "s16le",
+            "channels": 1,
+        }
+    )
+    event = ws.receive_json()
+    assert event["type"] == "audio_configured"
 
 
 class WebSocketMockTest(unittest.TestCase):
+    def test_audio_requires_config_and_detects_sequence_gap(self):
+        with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+            ready = ws.receive_json()
+            ws.receive_json()
+            self.assertTrue(ready["audio_config_required"])
+            ws.send_bytes(bytes(160))
+            self.assertEqual(ws.receive_json()["type"], "audio_config_required")
+            configure_audio(ws)
+            ws.send_bytes(pack_audio_frame(1, 1, bytes(160)))
+            event = ws.receive_json()
+            self.assertEqual(event["type"], "audio_resync_required")
+            self.assertIn("sequence", event["reason"])
+
+    def test_pure_silence_never_reaches_streaming_asr(self):
+        class Recognizer:
+            two_pass_ready = False
+
+            def __init__(self):
+                self.calls = []
+
+            def create_session(self):
+                return ASRSession(self)
+
+            def recognize(self, pcm, cache, is_final):
+                self.calls.append((len(pcm), is_final))
+                return "幻觉文本"
+
+        recognizer = Recognizer()
+        with TestClient(app) as client:
+            app.state.asr = recognizer
+            with client.websocket_connect("/ws?session_id=silence-gate-test") as ws:
+                ws.receive_json()
+                ws.receive_json()
+                configure_audio(ws)
+                ws.send_bytes(pack_audio_frame(1, 0, bytes(19_200)))
+                ws.send_json({"type": "flush"})
+                ws.send_json({"type": "ping"})
+                for _ in range(10):
+                    if ws.receive_json()["type"] == "pong":
+                        break
+                self.assertEqual(recognizer.calls, [])
+
+    def test_offline_second_pass_revises_streaming_transaction(self):
+        class Recognizer:
+            two_pass_ready = True
+
+            def create_session(self):
+                return ASRSession(self)
+
+            def recognize(self, pcm, cache, is_final):
+                return "北京街道" if not is_final else ""
+
+            def recognize_final(self, pcm):
+                self.assert_pcm = pcm
+                return FinalASRHypothesis("上海街道。", 0.95)
+
+        with patch("app.server.VoiceActivitySegmenter", AlwaysSpeechSegmenter), TestClient(app) as client:
+            app.state.asr = Recognizer()
+            with client.websocket_connect("/ws?session_id=offline-revision-test") as ws:
+                ws.receive_json()
+                ws.receive_json()
+                configure_audio(ws)
+                ws.send_bytes(pack_audio_frame(1, 0, bytes(19_200)))
+                ws.send_json({"type": "flush"})
+                saw_finalized = False
+                for _ in range(60):
+                    event = ws.receive_json()
+                    saw_finalized |= event["type"] == "asr_finalized"
+                    if event["type"] == "image" and "上海街道" in event["prompt"]:
+                        self.assertNotIn("北京街道", event["prompt"])
+                        break
+                else:
+                    self.fail("offline correction was not rendered")
+                self.assertTrue(saw_finalized)
+                transactions = app.state.sessions[
+                    "offline-revision-test"
+                ].semantic_ledger.recent()
+                self.assertTrue(any(t["status"] == "revoked" for t in transactions))
+
+    def test_cumulative_asr_revision_revokes_committed_segment(self):
+        class Recognizer:
+            def __init__(self):
+                self.responses = iter(("北京街道", "上海街道"))
+
+            def create_session(self):
+                return ASRSession(self)
+
+            def recognize(self, pcm, cache, is_final):
+                return "上海街道" if is_final else next(self.responses)
+
+        old_mode = os.environ.get("ASR_OUTPUT_MODE")
+        old_pending = os.environ.get("MAX_PENDING_MS")
+        os.environ["ASR_OUTPUT_MODE"] = "cumulative"
+        os.environ["MAX_PENDING_MS"] = "20"
+        try:
+            with patch("app.server.VoiceActivitySegmenter", AlwaysSpeechSegmenter), TestClient(app) as client:
+                app.state.asr = Recognizer()
+                with client.websocket_connect(
+                    "/ws?session_id=cumulative-revision-test"
+                ) as ws:
+                    ws.receive_json()
+                    ws.receive_json()
+                    configure_audio(ws)
+                    ws.send_bytes(pack_audio_frame(1, 0, bytes(19_200)))
+                    for _ in range(30):
+                        event = ws.receive_json()
+                        if event["type"] == "image":
+                            self.assertIn("北京街道", event["prompt"])
+                            break
+                    else:
+                        self.fail("first semantic transaction was not committed")
+
+                    ws.send_bytes(pack_audio_frame(1, 1, bytes(19_200)))
+                    ws.send_json({"type": "flush"})
+                    saw_revoke_event = False
+                    for _ in range(40):
+                        event = ws.receive_json()
+                        saw_revoke_event |= (
+                            event["type"] == "semantic"
+                            and event.get("status") == "revoked"
+                        )
+                        if event["type"] == "image" and "上海街道" in event["prompt"]:
+                            self.assertNotIn("北京街道", event["prompt"])
+                            self.assertTrue(saw_revoke_event)
+                            break
+                    else:
+                        self.fail("revised semantic transaction was not published")
+
+                    transactions = app.state.sessions[
+                        "cumulative-revision-test"
+                    ].semantic_ledger.recent()
+                    self.assertTrue(any(t["status"] == "revoked" for t in transactions))
+                    self.assertTrue(
+                        any(
+                            t["status"] == "committed" and "上海" in t["text"]
+                            for t in transactions
+                        )
+                    )
+        finally:
+            if old_mode is None:
+                os.environ.pop("ASR_OUTPUT_MODE", None)
+            else:
+                os.environ["ASR_OUTPUT_MODE"] = old_mode
+            if old_pending is None:
+                os.environ.pop("MAX_PENDING_MS", None)
+            else:
+                os.environ["MAX_PENDING_MS"] = old_pending
+
+    def test_reset_during_planning_discards_old_patch(self):
+        async def delayed(_planner, state, text):
+            await asyncio.sleep(0.03)
+            return local_decision(state, text)
+
+        with (
+            patch.object(IncrementalPlanner, "plan", delayed),
+            TestClient(app) as client,
+            client.websocket_connect("/ws") as ws,
+        ):
+            ws.receive_json()
+            ws.receive_json()
+            ws.send_json({"type": "text", "value": "北京街道"})
+            for _ in range(10):
+                if ws.receive_json()["type"] == "planning":
+                    break
+            ws.send_json({"type": "reset"})
+            for _ in range(10):
+                if ws.receive_json()["type"] == "reset_done":
+                    break
+            ws.send_json({"type": "text", "value": "东京街道"})
+            for _ in range(20):
+                event = ws.receive_json()
+                if event["type"] == "image":
+                    self.assertIn("东京", event["prompt"])
+                    self.assertNotIn("北京", event["prompt"])
+                    break
+            else:
+                self.fail("new scene missing after reset")
+
+    def test_binary_audio_segments_preserve_provenance_and_waiting_clause(self):
+        class Recognizer:
+            def __init__(self):
+                self.responses = iter(
+                    [
+                        "生成一张北京秋天街道的图像",
+                        "嗯路上有老人和小孩嗯",
+                        "天空中飞着",
+                        "几只白鸽嗯嗯",
+                    ]
+                )
+
+            def create_session(self):
+                return ASRSession(self)
+
+            def recognize(self, pcm, cache, is_final):
+                return "" if is_final else next(self.responses)
+
+        with patch("app.server.VoiceActivitySegmenter", AlwaysSpeechSegmenter), TestClient(app) as client:
+            app.state.asr = Recognizer()
+            with client.websocket_connect("/ws?session_id=binary-beijing-replay") as ws:
+                ws.receive_json()
+                ws.receive_json()
+                configure_audio(ws)
+                segments = []
+                for index in range(4):
+                    ws.send_bytes(pack_audio_frame(1, index, bytes(19_200)))
+                    ws.send_json({"type": "flush"})
+                    for _ in range(20):
+                        event = ws.receive_json()
+                        if event["type"] == "transcript" and event.get("segment_id"):
+                            segments.append(event["segment_id"])
+                        if index == 2 and event["type"] == "noop":
+                            self.assertEqual(event["status"], "wait")
+                            break
+                        if event["type"] == "image":
+                            if index == 3:
+                                for text in (
+                                    "北京",
+                                    "秋天",
+                                    "老人",
+                                    "小孩",
+                                    "天空中飞着几只白鸽",
+                                ):
+                                    self.assertIn(text, event["prompt"])
+                                self.assertNotIn("嗯", event["prompt"])
+                            break
+                    else:
+                        self.fail("segment failed to complete")
+                self.assertEqual(len(set(segments)), 4)
+                session = app.state.sessions["binary-beijing-replay"]
+                self.assertIn("嗯", session.transcript)
+                self.assertEqual(
+                    len(
+                        [
+                            e
+                            for e in session.scene.entities.values()
+                            if e["name"] == "白鸽"
+                        ]
+                    ),
+                    1,
+                )
+
+    def test_queued_effective_descriptions_are_all_committed(self):
+        with (
+            TestClient(app) as client,
+            client.websocket_connect("/ws?session_id=beijing-replay") as ws,
+        ):
+            ws.receive_json()
+            ws.receive_json()
+            for text in (
+                "生成一张北京的秋天街道的图像",
+                "嗯路上有老人和小孩嗯",
+                "天空中飞着",
+                "几只白鸽嗯嗯",
+            ):
+                ws.send_json({"type": "text", "value": text})
+            for _ in range(45):
+                event = ws.receive_json()
+                if event["type"] == "image" and "白鸽" in event["prompt"]:
+                    for word in ("北京", "秋天", "老人", "小孩", "几只白鸽"):
+                        self.assertIn(word, event["prompt"])
+                    self.assertEqual(event["prompt"].count("白鸽"), 1)
+                    break
+            else:
+                self.fail("latest complete scene missing")
+            ws.send_json({"type": "diagnostics"})
+            for _ in range(10):
+                event = ws.receive_json()
+                if event["type"] == "diagnostics":
+                    self.assertTrue(
+                        any(r["stage"] == "scene_accepted" for r in event["records"])
+                    )
+                    self.assertLessEqual(len(event["records"]), 200)
+                    break
+            else:
+                self.fail("diagnostics missing")
+
+    def test_filler_does_not_cancel_render_or_increment_revision(self):
+        os.environ["MOCK_RENDER_STEPS"] = "30"
+        os.environ["MOCK_RENDER_STEP_SECONDS"] = "0.003"
+        with (
+            TestClient(app) as client,
+            client.websocket_connect("/ws?session_id=filler-no-cancel") as ws,
+        ):
+            ws.receive_json()
+            ws.receive_json()
+            ws.send_json({"type": "text", "value": "生成北京秋天的街道"})
+            for _ in range(15):
+                if ws.receive_json()["type"] == "working":
+                    break
+            else:
+                self.fail("render not started")
+            version = app.state.sessions["filler-no-cancel"].revision
+            ws.send_json({"type": "text", "value": "嗯嗯嗯"})
+            for _ in range(15):
+                event = ws.receive_json()
+                self.assertNotEqual(event["type"], "cancelled")
+                if event["type"] == "image":
+                    self.assertEqual(event["revision"], version)
+                    break
+            else:
+                self.fail("filler prevented image publication")
+            self.assertEqual(app.state.sessions["filler-no-cancel"].revision, version)
+
     def test_noop_completes_and_worker_accepts_next_instruction(self):
         with TestClient(app) as client, client.websocket_connect("/ws") as ws:
             ws.receive_json()
@@ -101,7 +442,7 @@ class WebSocketMockTest(unittest.TestCase):
                     event = ws.receive_json()
                     seen.append(event["type"])
                     if event["type"] == "image":
-                        self.assertIn("snowy", event["prompt"])
+                        self.assertIn("雪地", event["prompt"])
                         self.assertGreater(len(event["png_base64"]), 100)
                         break
                 else:
@@ -163,6 +504,8 @@ class WebSocketMockTest(unittest.TestCase):
             ws.send_json(
                 {
                     "type": "audio_config",
+                    "audio_protocol": "ddpcm-v1",
+                    "stream_epoch": 1,
                     "sample_rate": 48_000,
                     "format": "f32",
                     "channels": 2,

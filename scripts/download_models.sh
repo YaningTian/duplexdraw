@@ -8,6 +8,9 @@ MODELS_DIR="${MODELS_DIR:-/disk/yaningtian/models}"
 RETRY_SECONDS="${RETRY_SECONDS:-30}"
 HF_ENDPOINT="${HF_ENDPOINT:-https://huggingface.co}"
 export HF_ENDPOINT
+# The large FunASR checkpoints are regular Git-LFS files. Plain HTTP is more
+# reliable when the optional Xet/CAS reconstruction service is unavailable.
+export HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"
 
 mkdir -p "$MODELS_DIR"
 HF_BIN="$(dirname "$PYTHON_BIN")/hf"
@@ -64,9 +67,21 @@ retry_command 'funasr/paraformer-zh-streaming' \
   "$HF_BIN" download funasr/paraformer-zh-streaming \
   --local-dir "$MODELS_DIR/paraformer-zh-streaming"
 
-retry_command 'stabilityai/sd-turbo' \
-  "$HF_BIN" download stabilityai/sd-turbo \
-  --local-dir "$MODELS_DIR/sd-turbo"
+retry_command 'funasr/paraformer-zh' \
+  "$HF_BIN" download funasr/paraformer-zh \
+  --local-dir "$MODELS_DIR/paraformer-zh"
+
+retry_command 'funasr/fsmn-vad' \
+  "$HF_BIN" download funasr/fsmn-vad \
+  --local-dir "$MODELS_DIR/fsmn-vad"
+
+retry_command 'funasr/ct-punc' \
+  "$HF_BIN" download funasr/ct-punc \
+  --local-dir "$MODELS_DIR/ct-punc"
+
+retry_command 'black-forest-labs/FLUX.2-klein-4B' \
+  "$HF_BIN" download black-forest-labs/FLUX.2-klein-4B \
+  --local-dir "$MODELS_DIR/flux2-klein-4b"
 
 log "All models downloaded to $MODELS_DIR"
 log 'Set ASR_MODEL and IMAGE_MODEL to these local paths when starting the app.'

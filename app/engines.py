@@ -6,7 +6,9 @@ import io
 import os
 import threading
 import time
+import uuid
 from dataclasses import dataclass
+from typing import Any
 
 from PIL import Image, ImageDraw
 
@@ -18,6 +20,24 @@ CHUNK_SAMPLES = 9_600
 class ASRResult:
     text: str
     is_final: bool = False
+    segment_id: str = ""
+    sequence: int = 0
+    start_sample: int = 0
+    end_sample: int = 0
+    hypothesis: str = ""
+    revision: int = 0
+    revised: bool = False
+    confidence: float | None = None
+    timestamps: tuple[tuple[int, int], ...] = ()
+    stable_prefix_length: int = 0
+    pass_type: str = "streaming"
+
+
+@dataclass(frozen=True)
+class FinalASRHypothesis:
+    text: str
+    confidence: float | None = None
+    timestamps: tuple[tuple[int, int], ...] = ()
 
 
 class TranscriptNormalizer:
@@ -29,6 +49,9 @@ class TranscriptNormalizer:
         self.mode = mode
         self.last_hypothesis = ""
         self.emitted = ""
+        self.hypothesis = ""
+        self.revised = False
+        self.stable_prefix_length = 0
 
     @staticmethod
     def _overlap(left: str, right: str) -> int:
@@ -40,33 +63,67 @@ class TranscriptNormalizer:
 
     def push(self, hypothesis: str) -> str:
         text = hypothesis.strip()
+        self.revised = False
+        previous = self.hypothesis
         if not text:
             return ""
         if self.mode == "delta":
             delta = text
-        elif text == self.last_hypothesis or text == self.emitted:
+            self.hypothesis += text
+        elif text == self.last_hypothesis or text == self.hypothesis:
             delta = ""
         elif self.last_hypothesis and text.startswith(self.last_hypothesis):
             delta = text[len(self.last_hypothesis) :]
-        elif self.emitted and text.startswith(self.emitted):
-            delta = text[len(self.emitted) :]
+            self.hypothesis = text
+        elif self.hypothesis and text.startswith(self.hypothesis):
+            delta = text[len(self.hypothesis) :]
+            self.hypothesis = text
         else:
-            overlap = self._overlap(self.emitted, text)
-            delta = text[overlap:] if overlap else text
+            # A cumulative recognizer may revise an earlier token (for example
+            # "白个" -> "白鸽").  Expose that replacement instead of turning
+            # it into an append-only transcript.  Delta mode never enters here.
+            looks_cumulative = bool(self.last_hypothesis) and (
+                self.mode == "cumulative" or (
+                self.mode == "auto"
+                and len(text) >= max(2, len(self.last_hypothesis) // 2)
+                and text[:1] == self.last_hypothesis[:1]
+                )
+            )
+            if looks_cumulative:
+                self.revised = True
+                self.hypothesis = text
+                delta = text
+            else:
+                overlap = self._overlap(self.emitted, text)
+                delta = text[overlap:] if overlap else text
+                self.hypothesis += delta
         self.last_hypothesis = text
         if delta:
-            self.emitted += delta
+            self.emitted = self.hypothesis if self.revised else self.emitted + delta
+        if self.mode == "delta":
+            self.stable_prefix_length = len(self.hypothesis)
+        else:
+            self.stable_prefix_length = 0
+            for left, right in zip(previous, self.hypothesis):
+                if left != right:
+                    break
+                self.stable_prefix_length += 1
         return delta
 
     def reset(self) -> None:
         self.last_hypothesis = ""
         self.emitted = ""
+        self.hypothesis = ""
+        self.revised = False
+        self.stable_prefix_length = 0
 
 
 class StreamingASR:
     def __init__(self) -> None:
         self.mock = os.getenv("MOCK_MODE", "0") == "1"
         self.lock = threading.Lock()
+        self.final_lock = threading.Lock()
+        self.final_model = None
         if not self.mock:
             from funasr import AutoModel
 
@@ -75,7 +132,46 @@ class StreamingASR:
                 model=model_id,
                 hub=os.getenv("ASR_HUB", "hf"),
                 device=os.getenv("ASR_DEVICE", "cpu"),
+                disable_update=True,
+                disable_pbar=True,
             )
+            if os.getenv("ASR_2PASS", "1") == "1":
+                final_model = os.getenv(
+                    "ASR_FINAL_MODEL", "/disk/yaningtian/models/paraformer-zh"
+                )
+                vad_model = os.getenv(
+                    "ASR_FINAL_VAD_MODEL", "/disk/yaningtian/models/fsmn-vad"
+                )
+                punc_model = os.getenv(
+                    "ASR_PUNC_MODEL", "/disk/yaningtian/models/ct-punc"
+                )
+                required = os.getenv("ASR_2PASS_REQUIRED", "1") == "1"
+                missing = []
+                for path in (final_model, vad_model, punc_model):
+                    if not path.startswith("/"):
+                        continue
+                    required_path = (
+                        os.path.join(path, "model.pt")
+                        if os.path.isdir(path)
+                        else path
+                    )
+                    if not os.path.isfile(required_path):
+                        missing.append(required_path)
+                if missing and required:
+                    raise FileNotFoundError(
+                        "2-pass ASR models missing: " + ", ".join(missing)
+                    )
+                if not missing:
+                    self.final_model = AutoModel(
+                        model=final_model,
+                        vad_model=vad_model,
+                        punc_model=punc_model,
+                        hub=os.getenv("ASR_HUB", "hf"),
+                        device=os.getenv("ASR_FINAL_DEVICE", "cpu"),
+                        disable_update=True,
+                        disable_pbar=True,
+                        vad_kwargs={"max_single_segment_time": 30_000},
+                    )
 
     def create_session(self) -> ASRSession:
         return ASRSession(self)
@@ -97,43 +193,152 @@ class StreamingASR:
             )
         return (result[0].get("text", "") if result else "").strip()
 
+    @property
+    def two_pass_ready(self) -> bool:
+        return self.final_model is not None
+
+    @staticmethod
+    def _timestamps(raw: Any) -> tuple[tuple[int, int], ...]:
+        if not isinstance(raw, list):
+            return ()
+        values = []
+        for item in raw:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                try:
+                    values.append((int(item[0]), int(item[1])))
+                except (TypeError, ValueError):
+                    continue
+        return tuple(values)
+
+    @classmethod
+    def _result_timestamps(cls, item: dict[str, Any]) -> tuple[tuple[int, int], ...]:
+        timestamps = cls._timestamps(item.get("timestamp"))
+        if timestamps:
+            return timestamps
+        sentence_info = item.get("sentence_info")
+        if not isinstance(sentence_info, list):
+            return ()
+        values: list[tuple[int, int]] = []
+        for sentence in sentence_info:
+            if not isinstance(sentence, dict):
+                continue
+            try:
+                values.append((int(sentence["start"]), int(sentence["end"])))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return tuple(values)
+
+    def recognize_final(self, pcm: bytes) -> FinalASRHypothesis:
+        if self.final_model is None or not pcm:
+            return FinalASRHypothesis("")
+        import numpy as np
+
+        speech = np.frombuffer(pcm, dtype="<i2").astype("float32") / 32768.0
+        with self.final_lock:
+            result = self.final_model.generate(
+                input=speech,
+                batch_size_s=60,
+                batch_size_threshold_s=30,
+                sentence_timestamp=True,
+            )
+        item = result[0] if result else {}
+        confidence = item.get("confidence", item.get("score"))
+        try:
+            confidence = float(confidence) if confidence is not None else None
+        except (TypeError, ValueError):
+            confidence = None
+        return FinalASRHypothesis(
+            str(item.get("text", "")).strip(),
+            confidence,
+            self._result_timestamps(item),
+        )
+
 
 class ASRSession:
     def __init__(self, asr: StreamingASR) -> None:
         self.asr = asr
         self.cache: dict = {}
         self.buf = bytearray()
-        self.normalizer = TranscriptNormalizer(os.getenv("ASR_OUTPUT_MODE", "auto"))
+        self.normalizer = TranscriptNormalizer(os.getenv("ASR_OUTPUT_MODE", "delta"))
+        self.stream_id = uuid.uuid4().hex[:12]
+        self.segment = 1
+        self.sequence = 0
+        self.position = 0
+        self.segment_start = 0
+        self.active = False
+        self.revision = 0
+
+    def event(self, text: str, final: bool = False) -> ASRResult:
+        self.sequence += 1
+        self.revision += 1
+        return ASRResult(
+            text,
+            final,
+            f"{self.stream_id}-{self.segment}",
+            self.sequence,
+            self.segment_start,
+            self.position,
+            self.normalizer.hypothesis,
+            self.revision,
+            self.normalizer.revised,
+            stable_prefix_length=self.normalizer.stable_prefix_length,
+        )
+
+    def revise_final(
+        self, previous: ASRResult, hypothesis: FinalASRHypothesis
+    ) -> ASRResult:
+        self.sequence += 1
+        return ASRResult(
+            hypothesis.text,
+            True,
+            previous.segment_id,
+            self.sequence,
+            previous.start_sample,
+            previous.end_sample,
+            hypothesis.text,
+            previous.revision + 1,
+            True,
+            hypothesis.confidence,
+            hypothesis.timestamps,
+            len(hypothesis.text),
+            "offline",
+        )
 
     def feed(self, pcm: bytes) -> list[ASRResult]:
+        if pcm:
+            self.active = True
         self.buf.extend(pcm)
         emissions: list[ASRResult] = []
         byte_count = CHUNK_SAMPLES * 2
         while len(self.buf) >= byte_count:
             data = bytes(self.buf[:byte_count])
             del self.buf[:byte_count]
+            self.position += CHUNK_SAMPLES
             text = self.normalizer.push(
                 self.asr.recognize(data, self.cache, is_final=False)
             )
             if text:
-                emissions.append(ASRResult(text))
+                emissions.append(self.event(text))
         return emissions
 
     def flush(self) -> list[ASRResult]:
         emissions: list[ASRResult] = []
-        if self.buf:
-            data = bytes(self.buf)
-            if len(data) % 2:
-                data = data[:-1]
-            if data:
-                text = self.normalizer.push(
-                    self.asr.recognize(data, self.cache, is_final=True)
-                )
-                if text:
-                    emissions.append(ASRResult(text, is_final=True))
+        if self.active:
+            data = bytes(self.buf[: len(self.buf) // 2 * 2])
+            self.position += len(data) // 2
+            # A whole number of chunks still leaves model look-ahead state.
+            # Empty input + final=True flushes it instead of discarding it.
+            text = self.normalizer.push(
+                self.asr.recognize(data, self.cache, is_final=True)
+            )
+            emissions.append(self.event(text, final=True))
+            self.segment += 1
+            self.segment_start = self.position
+            self.revision = 0
         self.buf.clear()
         self.cache = {}
         self.normalizer.reset()
+        self.active = False
         return emissions
 
 
@@ -148,8 +353,9 @@ def is_oom_error(exc: BaseException) -> bool:
 class ImageRenderer:
     def __init__(self) -> None:
         self.mock = os.getenv("MOCK_MODE", "0") == "1"
-        self.edit_mode = os.getenv("EDIT_MODE", "img2img").lower()
         self.backend = os.getenv("IMAGE_BACKEND", "flux2-klein").lower()
+        if self.backend != "flux2-klein":
+            raise ValueError("IMAGE_BACKEND must be flux2-klein")
         self.device = os.getenv("IMAGE_DEVICE", "cuda:0")
         self.lock = threading.Lock()
         self.counter = 0
@@ -158,41 +364,21 @@ class ImageRenderer:
         if not self.mock:
             import torch
 
-            default_model = (
-                "/disk/yaningtian/models/flux2-klein-4b"
-                if self.backend == "flux2-klein"
-                else "/disk/yaningtian/models/sd-turbo"
-            )
+            default_model = "/disk/yaningtian/models/flux2-klein-4b"
             model_id = os.getenv("IMAGE_MODEL", default_model)
-            self.edit_pipe = None
-            if self.backend == "flux2-klein":
-                from diffusers import Flux2KleinPipeline
+            from diffusers import Flux2KleinPipeline
 
-                self.pipe = Flux2KleinPipeline.from_pretrained(
-                    model_id, torch_dtype=torch.bfloat16
-                )
-                if os.getenv("FLUX_CPU_OFFLOAD", "0") == "1":
-                    self.pipe.enable_model_cpu_offload()
-                else:
-                    self.pipe.to(self.device)
-            elif self.backend == "sd-turbo":
-                from diffusers import AutoPipelineForText2Image
-
-                self.pipe = AutoPipelineForText2Image.from_pretrained(
-                    model_id, torch_dtype=torch.float16, variant="fp16"
-                ).to(self.device)
-                if self.edit_mode == "img2img":
-                    from diffusers import AutoPipelineForImage2Image
-
-                    self.edit_pipe = AutoPipelineForImage2Image.from_pipe(self.pipe)
+            self.pipe = Flux2KleinPipeline.from_pretrained(
+                model_id, torch_dtype=torch.bfloat16
+            )
+            if os.getenv("FLUX_CPU_OFFLOAD", "0") == "1":
+                self.pipe.enable_model_cpu_offload()
             else:
-                raise ValueError(
-                    f"Unknown IMAGE_BACKEND={self.backend!r}; use sd-turbo or flux2-klein"
-                )
+                self.pipe.to(self.device)
 
     def prepare(self) -> None:
         """Compile only the transformer; callbacks remain outside the graph."""
-        if self.mock or self.backend != "flux2-klein":
+        if self.mock:
             return
         import logging
 
@@ -316,45 +502,24 @@ class ImageRenderer:
 
             try:
                 with torch.inference_mode():
-                    if self.backend == "flux2-klein":
-                        width = width or int(os.getenv("IMAGE_WIDTH", "768"))
-                        height = height or int(os.getenv("IMAGE_HEIGHT", "768"))
-                        arguments = {
-                            "prompt": prompt,
-                            "width": width,
-                            "height": height,
-                            "guidance_scale": float(
-                                os.getenv("IMAGE_GUIDANCE_SCALE", "1.0")
-                            ),
-                            "num_inference_steps": int(os.getenv("IMAGE_STEPS", "4")),
-                            "generator": generator,
-                            "callback_on_step_end": cancel_callback,
-                        }
-                        if self.edit_mode == "img2img" and previous is not None:
-                            arguments["image"] = previous.convert("RGB").resize(
-                                (width, height)
-                            )
-                        result = self.pipe(**arguments).images[0]
-                    elif self.edit_pipe is not None and previous is not None:
-                        result = self.edit_pipe(
-                            prompt=prompt,
-                            image=previous.resize((512, 512)),
-                            num_inference_steps=2,
-                            strength=0.5,
-                            guidance_scale=0.0,
-                            generator=generator,
-                            callback_on_step_end=cancel_callback,
-                        ).images[0]
-                    else:
-                        result = self.pipe(
-                            prompt=prompt,
-                            width=width or 512,
-                            height=height or 512,
-                            num_inference_steps=1,
-                            guidance_scale=0.0,
-                            generator=generator,
-                            callback_on_step_end=cancel_callback,
-                        ).images[0]
+                    width = width or int(os.getenv("IMAGE_WIDTH", "768"))
+                    height = height or int(os.getenv("IMAGE_HEIGHT", "768"))
+                    arguments = {
+                        "prompt": prompt,
+                        "width": width,
+                        "height": height,
+                        "guidance_scale": float(
+                            os.getenv("IMAGE_GUIDANCE_SCALE", "1.0")
+                        ),
+                        "num_inference_steps": int(os.getenv("IMAGE_STEPS", "4")),
+                        "generator": generator,
+                        "callback_on_step_end": cancel_callback,
+                    }
+                    if previous is not None:
+                        arguments["image"] = previous.convert("RGB").resize(
+                            (width, height)
+                        )
+                    result = self.pipe(**arguments).images[0]
                 if cancel_event.is_set():
                     raise RenderCancelled("render cancelled before publish")
                 return result

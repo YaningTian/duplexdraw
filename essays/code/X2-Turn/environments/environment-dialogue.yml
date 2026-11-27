@@ -1,0 +1,11 @@
+name: x2-turn-dialogue
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - openssl
+  - curl
+  - pip:
+      - -e ./voxtral-realtime
+      - -e ./full-duplex-demo[llm]

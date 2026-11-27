@@ -5,3 +5,7 @@ models/
 .env
 outputs/
 *.log
+
+# Upstream snapshot has no root license at the pinned commit. Keep the local
+# research copy, but do not redistribute it through this repository.
+essays/code/Voice-Light/

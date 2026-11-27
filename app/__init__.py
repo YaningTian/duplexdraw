@@ -1,1 +1,1 @@
-"""DuplexDraw prototype: asynchronous speech recognition and text-to-image generation."""
+"""DuplexDraw full-duplex speech-to-image application."""

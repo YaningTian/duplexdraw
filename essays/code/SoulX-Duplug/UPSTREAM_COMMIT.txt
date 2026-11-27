@@ -1,0 +1,4 @@
+Upstream: https://github.com/Soul-AILab/SoulX-Duplug
+Commit: a0b9063843df69619b087b95b74597b2176910b8
+Copied: 2026-11-27
+Excluded: .git directory and MP4 demo media

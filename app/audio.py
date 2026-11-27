@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import audioop
 import math
-import struct
 from dataclasses import dataclass
 
 TARGET_RATE = 16_000
@@ -39,7 +38,7 @@ class AudioResampler:
     def process(self, pcm: bytes, final: bool = False) -> bytes:
         if len(pcm) % 2:
             pcm = pcm[:-1]
-        if not pcm:
+        if not pcm and not (final and self._soxr is not None):
             return b""
         if self.source_rate == TARGET_RATE:
             return pcm
@@ -131,9 +130,3 @@ class VoiceActivitySegmenter:
         self.voiced_run = 0
         self.silent_run = 0
         return [SpeechSignal("speech_end")]
-
-
-def pcm_from_float_samples(samples: list[float]) -> bytes:
-    """Small test helper; the browser performs the equivalent conversion."""
-    values = [max(-32768, min(32767, round(value * 32767))) for value in samples]
-    return struct.pack(f"<{len(values)}h", *values)

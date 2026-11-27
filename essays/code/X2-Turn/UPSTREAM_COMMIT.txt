@@ -1,0 +1,4 @@
+Upstream: https://github.com/X-Square-Robot/X2-Turn
+Commit: 67ec3fe49f1977ee3129f7eaed603c04d8ed23c5
+Copied: 2026-11-27
+Excluded: .git directory and MP4 demo media

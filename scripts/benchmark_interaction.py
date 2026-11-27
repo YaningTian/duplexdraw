@@ -48,7 +48,7 @@ def main():
                 session = server.app.state.sessions[ready["session_id"]]
                 session.seed = 42
                 # This benchmark intentionally measures local interpretation only.
-                session.planner.cloud.api_key = ""
+                session.planner.api_key = ""
                 for i in range(args.count + (1 if editing else 0)):
                     if not editing:
                         ws.send_json({"type": "reset"})

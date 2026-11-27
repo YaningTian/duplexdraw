@@ -10,6 +10,12 @@ class FakeVAD:
 
 
 class AudioTests(unittest.TestCase):
+    def test_streaming_resampler_drains_tail_on_empty_final(self):
+        resampler = AudioResampler(48_000)
+        first = resampler.process(bytes(4_800 * 2))
+        tail = resampler.process(b"", final=True)
+        self.assertEqual(len(first) + len(tail), 3_200)
+
     def test_48k_audio_is_resampled_to_16k(self):
         source = bytes(4_800 * 2)  # 100ms mono s16le
         output = AudioResampler(48_000).process(source, final=True)

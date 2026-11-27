@@ -8,8 +8,10 @@ import json
 import os
 import re
 import secrets
+import struct
 import threading
 import time
+from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,9 +22,9 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .audio import AudioResampler, VoiceActivitySegmenter
-from .control import SceneController
 from .engines import (
     ASRResult,
+    ASRSession,
     ImageRenderer,
     RenderCancelled,
     StreamingASR,
@@ -30,10 +32,30 @@ from .engines import (
     image_to_png_bytes,
     is_oom_error,
 )
-from .planner import HybridScenePlanner, ScenePlan
+from .incremental import IncrementalPlanner
+from .scene import SceneState, clean_speech
+from .semantics import CommitPolicy, SemanticInput, SemanticLedger
 
 WEB = Path(__file__).resolve().parent.parent / "web"
 SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
+AUDIO_MAGIC = b"DDV1"
+AUDIO_HEADER = struct.Struct("<4sIII")
+
+
+def pack_audio_frame(epoch: int, sequence: int, pcm: bytes) -> bytes:
+    if len(pcm) % 2:
+        raise ValueError("PCM payload must contain complete int16 samples")
+    return AUDIO_HEADER.pack(AUDIO_MAGIC, epoch, sequence, len(pcm) // 2) + pcm
+
+
+def unpack_audio_frame(frame: bytes) -> tuple[int, int, bytes]:
+    if len(frame) < AUDIO_HEADER.size:
+        raise ValueError("audio frame header is missing")
+    magic, epoch, sequence, sample_count = AUDIO_HEADER.unpack_from(frame)
+    pcm = frame[AUDIO_HEADER.size :]
+    if magic != AUDIO_MAGIC or len(pcm) != sample_count * 2:
+        raise ValueError("invalid ddpcm-v1 audio frame")
+    return epoch, sequence, pcm
 
 
 async def _png_base64(image) -> str:
@@ -46,13 +68,36 @@ class Snapshot:
     revision: int
     prompt: str
     image: Any
+    scene: SceneState
+
+
+@dataclass(frozen=True)
+class RenderPlan:
+    revision: int
+    operation: str
+    prompt: str
+    edit_instruction: str
+    source: str = "local_fallback"
+
+    @property
+    def render_prompt(self) -> str:
+        if self.operation == "edit" and self.edit_instruction:
+            return f"{self.prompt}。本轮编辑：{self.edit_instruction}"
+        return self.prompt
 
 
 @dataclass
 class SessionState:
     session_id: str
-    planner: HybridScenePlanner = field(default_factory=HybridScenePlanner)
+    planner: IncrementalPlanner = field(default_factory=IncrementalPlanner)
+    scene: SceneState = field(default_factory=SceneState)
+    semantic_ledger: SemanticLedger = field(default_factory=SemanticLedger)
+    waiting_text: str = ""
+    diagnostics: deque = field(default_factory=lambda: deque(maxlen=200))
+    semantic_busy: bool = False
+    resume_pending: bool = False
     transcript: str = ""
+    transcript_segments: dict[str, str] = field(default_factory=dict)
     current_prompt: str = ""
     revision: int = 0
     epoch: int = 0
@@ -68,19 +113,23 @@ class SessionState:
         self.last_seen = time.monotonic()
 
     def rebase_planner(self) -> None:
-        self.planner = HybridScenePlanner(SceneController())
-        if self.current_prompt:
-            self.planner.local.add(self.current_prompt, self.revision)
+        self.planner = IncrementalPlanner()
 
     def reset(self) -> None:
         self.epoch += 1
         self.transcript = ""
+        self.transcript_segments.clear()
         self.current_prompt = ""
         self.previous_img = None
         self.snapshots.clear()
+        self.scene = SceneState()
+        self.semantic_ledger.rebase(self.scene)
+        self.waiting_text = ""
+        self.semantic_busy = False
+        self.resume_pending = False
         self.pending_revision = None
         self.revision += 1
-        self.planner = HybridScenePlanner(SceneController())
+        self.planner = IncrementalPlanner()
         self.touch()
 
     def undo(self) -> Snapshot | None:
@@ -90,6 +139,11 @@ class SessionState:
         restored = self.snapshots[-1] if self.snapshots else None
         self.previous_img = restored.image if restored else None
         self.current_prompt = restored.prompt if restored else ""
+        self.scene = restored.scene.clone() if restored else SceneState()
+        self.semantic_ledger.rebase(self.scene)
+        self.waiting_text = ""
+        self.pending_revision = None
+        self.resume_pending = False
         self.revision += 1
         self.rebase_planner()
         self.touch()
@@ -102,6 +156,10 @@ class SessionState:
         restored = self.snapshots[-1] if self.snapshots else None
         self.previous_img = restored.image if restored else None
         self.current_prompt = restored.prompt if restored else ""
+        self.scene = restored.scene.clone() if restored else SceneState()
+        self.semantic_ledger.rebase(self.scene)
+        self.waiting_text = ""
+        self.resume_pending = False
         self.revision += 1
         self.rebase_planner()
         self.touch()
@@ -116,6 +174,11 @@ def _new_metrics() -> dict[str, int]:
         "failed": 0,
         "planner_fallbacks": 0,
         "audio_overruns": 0,
+        "audio_frames": 0,
+        "audio_resyncs": 0,
+        "asr_offline_corrections": 0,
+        "semantic_queue_compactions": 0,
+        "ledger_compactions": 0,
     }
 
 
@@ -149,7 +212,7 @@ async def lifespan(app: FastAPI):
         await asyncio.gather(reaper, return_exceptions=True)
 
 
-app = FastAPI(title="DuplexDraw", version="2.1.0", lifespan=lifespan)
+app = FastAPI(title="DuplexDraw", version="2.4.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=WEB), name="static")
 
 
@@ -202,10 +265,9 @@ async def ws_endpoint(ws: WebSocket):
             session.render_cancel.set()
         # A disconnected owner cannot publish its in-flight candidate. Restore
         # the last displayed scene before transferring ownership.
-        if session.pending_revision is not None:
-            session.restore_published()
-        else:
-            session.rebase_planner()
+        session.pending_revision = None
+        session.semantic_busy = False
+        session.rebase_planner()
     session.connection_epoch += 1
     connection_epoch = session.connection_epoch
     session.touch()
@@ -214,25 +276,43 @@ async def ws_endpoint(ws: WebSocket):
     asr = app.state.asr.create_session()
     renderer = app.state.renderer
     resampler = AudioResampler()
-    vad = VoiceActivitySegmenter(end_ms=int(os.getenv("SPEECH_END_MS", "600")))
+    vad = VoiceActivitySegmenter(end_ms=int(os.getenv("SPEECH_END_MS", "450")))
     send_lock = asyncio.Lock()
-    audio_queue: asyncio.Queue[tuple[str, bytes]] = asyncio.Queue(maxsize=40)
-    semantic_queue: asyncio.Queue[tuple[str, float, int]] = asyncio.Queue()
+    audio_queue: asyncio.Queue[tuple[int, str, bytes, int]] = asyncio.Queue(maxsize=40)
+    offline_queue: asyncio.Queue[
+        tuple[int, int, ASRSession, ASRResult, bytes]
+    ] = (
+        asyncio.Queue(maxsize=8)
+    )
+    semantic_queue: asyncio.Queue[SemanticInput] = asyncio.Queue(
+        maxsize=int(os.getenv("SEMANTIC_QUEUE_MAX", "8"))
+    )
     wake_render = asyncio.Event()
-    pending_parts: list[str] = []
+    pending_segments: dict[str, str] = {}
+    pending_candidate_id: str | None = None
+    pending_asr_revision = 0
+    revised_segments: set[str] = set()
     first_pending_at: float | None = None
-    last_pending_at: float | None = None
-    latest: tuple[int, ScenePlan, float, float, int] | None = None
-    current_cancel: threading.Event | None = None
+    latest: tuple[int, RenderPlan, float, float, int] | None = None
     last_attempted_revision = -1
     closed = False
     warned_planner = False
-    semantic_generation = 0
+    planning_task: asyncio.Task | None = None
     audio_started = False
+    audio_configured = False
+    configured_epoch = -1
+    expected_audio_sequence = 0
+    input_generation = 0
+    configured_rate = 16_000
     speaking = False
+    seen_asr_events: set[tuple[str, int]] = set()
     protocol_v2 = ws.query_params.get("protocol") == "2"
     progressive = protocol_v2 and os.getenv("PROGRESSIVE_RENDER", "1") == "1"
     max_pending = float(os.getenv("MAX_PENDING_MS", "2000")) / 1000
+    semantic_stable = float(os.getenv("SEMANTIC_STABLE_MS", "250")) / 1000
+    last_pending_at: float | None = None
+    transcript_limit = int(os.getenv("TRANSCRIPT_MAX_CHARS", "20000"))
+    ledger_limit = int(os.getenv("SEMANTIC_LEDGER_MAX", "200"))
     render_debounce = float(os.getenv("RENDER_DEBOUNCE_MS", "50")) / 1000
 
     async def send(payload: dict) -> None:
@@ -244,6 +324,16 @@ async def ws_endpoint(ws: WebSocket):
             except (RuntimeError, WebSocketDisconnect):
                 pass
 
+    def trace(stage: str, **fields) -> None:
+        session.diagnostics.append(
+            {
+                "stage": stage,
+                "time": time.time(),
+                "revision": session.revision,
+                **fields,
+            }
+        )
+
     def owns_session() -> bool:
         return session.connection_epoch == connection_epoch
 
@@ -254,78 +344,545 @@ async def ws_endpoint(ws: WebSocket):
             return True
         return False
 
-    async def commit_pending(reason: str) -> None:
-        nonlocal first_pending_at, last_pending_at, semantic_generation
-        if not pending_parts:
+    def cancel_planning() -> bool:
+        task = planning_task
+        if task is not None and not task.done():
+            task.cancel()
+            return True
+        return False
+
+    async def require_audio_resync(reason: str) -> None:
+        nonlocal audio_configured, input_generation, audio_started
+        audio_configured = False
+        audio_started = False
+        input_generation += 1
+        while not audio_queue.empty():
+            try:
+                audio_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        app.state.metrics["audio_resyncs"] += 1
+        await send(
+            {
+                "type": "audio_resync_required",
+                "reason": reason,
+                "next_stream_epoch": configured_epoch + 1,
+            }
+        )
+
+    def trim_transcript(active_segment: str = "") -> None:
+        if active_segment and len(
+            session.transcript_segments.get(active_segment, "")
+        ) > transcript_limit:
+            session.transcript_segments[active_segment] = (
+                session.transcript_segments[active_segment][-transcript_limit:]
+            )
+        while (
+            sum(len(value) for value in session.transcript_segments.values())
+            > transcript_limit
+            and len(session.transcript_segments) > 1
+        ):
+            removable = next(
+                (
+                    key
+                    for key in session.transcript_segments
+                    if key != active_segment
+                ),
+                None,
+            )
+            if removable is None:
+                break
+            session.transcript_segments.pop(removable)
+        session.transcript = "".join(session.transcript_segments.values())[
+            -transcript_limit:
+        ]
+
+    async def enqueue_semantic(item: SemanticInput) -> None:
+        if not semantic_queue.full():
+            semantic_queue.put_nowait(item)
             return
-        utterance = "".join(pending_parts).strip()
-        pending_parts.clear()
+        tail = semantic_queue._queue.pop()  # type: ignore[attr-defined]
+        session.semantic_ledger.discard(tail.transaction_id, "superseded")
+        combined_text = tail.text + item.text
+        combined_segments = tuple(dict.fromkeys(tail.segment_ids + item.segment_ids))
+        combined_revised = tuple(
+            dict.fromkeys(tail.revised_segments + item.revised_segments)
+        )
+        transaction = session.semantic_ledger.new_candidate(
+            session.scene,
+            (session.waiting_text + combined_text)[-4000:],
+            combined_segments,
+            max(tail.asr_revision, item.asr_revision),
+            "queue_compacted",
+            item.transaction_id,
+        )
+        semantic_queue.put_nowait(
+            SemanticInput(
+                combined_text[-4000:],
+                min(tail.started_at, item.started_at),
+                transaction.transaction_id,
+                combined_segments,
+                max(tail.asr_revision, item.asr_revision),
+                "queue_compacted",
+                combined_revised,
+            )
+        )
+        app.state.metrics["semantic_queue_compactions"] += 1
+
+    async def commit_pending(reason: str) -> None:
+        nonlocal \
+            first_pending_at, \
+            last_pending_at, \
+            pending_candidate_id, \
+            pending_asr_revision
+        if not pending_segments:
+            return
+        utterance = "".join(pending_segments.values()).strip()
         started_at = first_pending_at or time.monotonic()
-        first_pending_at = None
-        last_pending_at = None
         if utterance:
-            semantic_generation += 1
-            await semantic_queue.put((utterance, started_at, semantic_generation))
-            await send({"type": "utterance", "text": utterance, "reason": reason})
+            cleaned = clean_speech(utterance)
+            combined = session.waiting_text + cleaned
+            should_plan, stability = CommitPolicy.should_plan(combined, reason)
+            transaction = session.semantic_ledger.new_candidate(
+                session.scene,
+                combined,
+                tuple(pending_segments),
+                pending_asr_revision,
+                stability,
+                pending_candidate_id,
+            )
+            pending_candidate_id = transaction.transaction_id
+            trace(
+                "semantic_candidate",
+                raw=utterance,
+                cleaned=cleaned,
+                reason=reason,
+                stability=stability,
+                transaction_id=transaction.transaction_id,
+                segment_ids=list(pending_segments),
+                asr_revision=pending_asr_revision,
+                operations=[vars(op) for op in transaction.operations],
+            )
+            if not cleaned:
+                session.semantic_ledger.discard(transaction.transaction_id)
+                pending_segments.clear()
+                pending_candidate_id = None
+                first_pending_at = None
+                await send(
+                    {
+                        "type": "noop",
+                        "revision": session.revision,
+                        "message": "已忽略语气词，画面保持不变",
+                    }
+                )
+                return
+            if not should_plan:
+                if reason == "max_wait":
+                    first_pending_at = time.monotonic()
+                await send(
+                    {
+                        "type": "semantic",
+                        "status": "candidate",
+                        "text": combined,
+                        "stability": stability,
+                        "transaction": transaction.to_dict(),
+                        "scene_version": session.scene.version,
+                    }
+                )
+                return
+            if (
+                reason == "max_wait"
+                and last_pending_at is not None
+                and time.monotonic() - last_pending_at < semantic_stable
+            ):
+                return
+            commands = {
+                "撤销": "undo",
+                "撤销上一步": "undo",
+                "重置": "reset",
+                "清空画布": "reset",
+                "停止": "stop",
+                "停止生成": "stop",
+            }
+            if cleaned in commands:
+                session.semantic_ledger.discard(transaction.transaction_id)
+                pending_segments.clear()
+                pending_candidate_id = None
+                first_pending_at = None
+                await apply_control(commands[cleaned])
+                return
+            item = SemanticInput(
+                cleaned,
+                started_at,
+                transaction.transaction_id,
+                tuple(pending_segments),
+                pending_asr_revision,
+                reason,
+                tuple(revised_segments),
+            )
+            pending_segments.clear()
+            revised_segments.clear()
+            pending_candidate_id = None
+            pending_asr_revision = 0
+            first_pending_at = None
+            last_pending_at = None
+            await enqueue_semantic(item)
+            await send(
+                {
+                    "type": "utterance",
+                    "text": cleaned,
+                    "reason": reason,
+                    "transaction_id": transaction.transaction_id,
+                }
+            )
 
     async def accept_asr(results: list[ASRResult]) -> None:
-        nonlocal first_pending_at, last_pending_at
+        nonlocal \
+            first_pending_at, \
+            last_pending_at, \
+            pending_asr_revision, \
+            pending_candidate_id
         for result in results:
-            if not result.text:
+            if not owns_session():
+                return
+            event_key = (result.segment_id, result.sequence)
+            if result.segment_id and event_key in seen_asr_events:
                 continue
-            now = time.monotonic()
-            if first_pending_at is None:
-                first_pending_at = now
-            last_pending_at = now
-            pending_parts.append(result.text)
-            session.transcript += result.text
+            if result.segment_id:
+                seen_asr_events.add(event_key)
+                if len(seen_asr_events) > 2000:
+                    seen_asr_events.clear()
+                    seen_asr_events.add(event_key)
+            trace(
+                "asr",
+                segment_id=result.segment_id,
+                sequence=result.sequence,
+                raw=result.text,
+                hypothesis=result.hypothesis,
+                final=result.is_final,
+                asr_revision=result.revision,
+                revised=result.revised,
+                start_sample=result.start_sample,
+                end_sample=result.end_sample,
+            )
+            if not result.text:
+                if result.is_final:
+                    await send(
+                        {
+                            "type": "transcript",
+                            "text": session.transcript,
+                            "final": True,
+                            "segment_id": result.segment_id,
+                            "sequence": result.sequence,
+                            "asr_revision": result.revision,
+                            "revised": result.revised,
+                            "pass_type": result.pass_type,
+                            "confidence": result.confidence,
+                            "timestamps": result.timestamps,
+                            "stable_prefix_length": result.stable_prefix_length,
+                            "audio_start_ms": result.start_sample * 1000 // 16000,
+                            "audio_end_ms": result.end_sample * 1000 // 16000,
+                        }
+                    )
+                continue
+            if session.transcript and not session.transcript_segments:
+                session.transcript_segments["legacy"] = session.transcript
+            previous = session.transcript_segments.get(result.segment_id, "")
+            segment_text = (
+                result.hypothesis
+                if result.hypothesis
+                else result.text
+                if result.revised
+                else previous + result.text
+            )
+            session.transcript_segments[result.segment_id] = segment_text
+            trim_transcript(result.segment_id)
             session.touch()
             await send(
                 {
                     "type": "transcript",
                     "text": session.transcript,
                     "final": result.is_final,
+                    "segment_id": result.segment_id,
+                    "sequence": result.sequence,
+                    "asr_revision": result.revision,
+                    "revised": result.revised,
+                    "pass_type": result.pass_type,
+                    "confidence": result.confidence,
+                    "timestamps": result.timestamps,
+                    "stable_prefix_length": result.stable_prefix_length,
+                    "audio_start_ms": result.start_sample * 1000 // 16000,
+                    "audio_end_ms": result.end_sample * 1000 // 16000,
                 }
             )
-            if result.text.rstrip().endswith(("。", "！", "？", ".", "!", "?")):
+            semantic_piece = segment_text if result.revised else result.text
+            if clean_speech(semantic_piece):
+                now = time.monotonic()
+                if first_pending_at is None:
+                    first_pending_at = now
+                last_pending_at = now
+                if result.revised:
+                    pending_segments[result.segment_id] = segment_text
+                    revised_segments.add(result.segment_id)
+                    cancel_render()
+                    cancel_planning()
+                else:
+                    pending_segments[result.segment_id] = (
+                        pending_segments.get(result.segment_id, "") + result.text
+                    )
+                pending_asr_revision = max(pending_asr_revision, result.revision)
+                candidate_text = session.waiting_text + clean_speech(
+                    "".join(pending_segments.values())
+                )
+                transaction = session.semantic_ledger.new_candidate(
+                    session.scene,
+                    candidate_text,
+                    tuple(pending_segments),
+                    pending_asr_revision,
+                    "collecting",
+                    pending_candidate_id,
+                )
+                # The helper may create the first candidate for this window.
+                if pending_candidate_id is None:
+                    pending_candidate_id = transaction.transaction_id
+                await send(
+                    {
+                        "type": "semantic",
+                        "status": "candidate",
+                        "text": candidate_text,
+                        "stability": "collecting",
+                        "transaction": transaction.to_dict(),
+                        "scene_version": session.scene.version,
+                    }
+                )
+            elif not pending_segments and not session.semantic_busy:
+                await send(
+                    {
+                        "type": "noop",
+                        "revision": session.revision,
+                        "message": "已忽略语气词，画面保持不变",
+                    }
+                )
+            if segment_text.rstrip().endswith(("。", "！", "？", ".", "!", "?")):
                 await commit_pending("punctuation")
 
-    async def flush_asr(reason: str) -> None:
-        results = await asyncio.to_thread(asr.flush)
-        await accept_asr(results)
-        await commit_pending(reason)
-
     async def audio_loop() -> None:
-        nonlocal asr, speaking
-        while True:
-            kind, payload = await audio_queue.get()
-            if kind == "stop":
+        nonlocal asr, speaking, resampler, vad, audio_started
+        frame_bytes = 16_000 * 20 // 1000 * 2
+        pre_roll_frames = max(1, int(os.getenv("AUDIO_PREROLL_MS", "300")) // 20)
+        maximum_bytes = int(os.getenv("ASR_MAX_UTTERANCE_SECONDS", "120")) * 32_000
+        pre_roll: deque[bytes] = deque(maxlen=pre_roll_frames)
+        frame_buffer = bytearray()
+        utterance = bytearray()
+        asr_active = False
+        active_generation = -1
+
+        async def feed_asr(data: bytes, generation: int) -> None:
+            if not data:
                 return
-            if not owns_session():
+            owner_asr = asr
+            owner_epoch = session.epoch
+            results = await asyncio.to_thread(owner_asr.feed, data)
+            if (
+                owner_asr is asr
+                and owner_epoch == session.epoch
+                and generation == active_generation
+            ):
+                await accept_asr(results)
+
+        async def finalize(reason: str, generation: int) -> None:
+            nonlocal asr_active, utterance
+            owner_asr = asr
+            owner_epoch = session.epoch
+            pcm = bytes(utterance)
+            results = await asyncio.to_thread(owner_asr.flush)
+            if (
+                owner_asr is not asr
+                or owner_epoch != session.epoch
+                or generation != active_generation
+            ):
                 return
-            if kind == "flush":
-                await flush_asr("flush")
-                speaking = False
-                continue
-            pcm16 = resampler.process(payload)
-            if not pcm16:
-                continue
-            # Feed the entire packet before finalizing a VAD boundary. The old
-            # ordering finalized first, moving the final 100ms packet into the
-            # next utterance and truncating words at packet boundaries.
-            results = await asyncio.to_thread(asr.feed, pcm16)
             await accept_asr(results)
-            for signal in vad.feed(pcm16):
-                if signal.kind == "speech_start":
+            await commit_pending(reason)
+            final_result = next((value for value in reversed(results) if value.is_final), None)
+            if (
+                final_result is not None
+                and pcm
+                and getattr(app.state.asr, "two_pass_ready", False)
+            ):
+                await send(
+                    {
+                        "type": "asr_finalizing",
+                        "segment_id": final_result.segment_id,
+                    }
+                )
+                await offline_queue.put(
+                    (generation, owner_epoch, owner_asr, final_result, pcm)
+                )
+            utterance = bytearray()
+            asr_active = False
+
+        async def reset_pipeline(generation: int, source_rate: int) -> None:
+            nonlocal \
+                asr, \
+                resampler, \
+                vad, \
+                speaking, \
+                audio_started, \
+                asr_active, \
+                utterance, \
+                active_generation
+            asr = app.state.asr.create_session()
+            resampler = AudioResampler(source_rate)
+            vad = VoiceActivitySegmenter(
+                end_ms=int(os.getenv("SPEECH_END_MS", "450"))
+            )
+            pre_roll.clear()
+            frame_buffer.clear()
+            utterance = bytearray()
+            speaking = False
+            audio_started = False
+            asr_active = False
+            active_generation = generation
+
+        async def process_pcm(pcm16: bytes, generation: int) -> None:
+            nonlocal asr, asr_active, speaking, utterance
+            frame_buffer.extend(pcm16)
+            while len(frame_buffer) >= frame_bytes:
+                frame = bytes(frame_buffer[:frame_bytes])
+                del frame_buffer[:frame_bytes]
+                was_active = asr_active
+                signals = vad.feed(frame)
+                if not was_active:
+                    pre_roll.append(frame)
+                if any(signal.kind == "speech_start" for signal in signals):
                     speaking = True
+                    asr_active = True
+                    initial = b"".join(pre_roll)
+                    pre_roll.clear()
+                    utterance.extend(initial)
+                    await feed_asr(initial, generation)
                     interrupted = cancel_render()
                     await send(
                         {"type": "speech_start", "interrupted_render": interrupted}
                     )
-                elif signal.kind == "speech_end":
+                elif was_active:
+                    utterance.extend(frame)
+                    await feed_asr(frame, generation)
+                if any(signal.kind == "speech_end" for signal in signals):
                     speaking = False
                     await send({"type": "speech_end"})
-                    await flush_asr("silence")
+                    await finalize("silence", generation)
+                    pre_roll.clear()
+                elif asr_active and len(utterance) >= maximum_bytes:
+                    overlap = bytes(utterance[-pre_roll_frames * frame_bytes :])
+                    await finalize("max_duration", generation)
+                    asr = app.state.asr.create_session()
+                    asr_active = True
+                    speaking = True
+                    utterance.extend(overlap)
+                    await feed_asr(overlap, generation)
+
+        while True:
+            generation, kind, payload, source_rate = await audio_queue.get()
+            if kind == "stop":
+                return
+            if not owns_session():
+                return
+            if generation != active_generation:
+                await reset_pipeline(generation, source_rate)
+            if kind == "reset":
+                continue
+            if kind == "flush":
+                tail = resampler.process(b"", final=True)
+                if tail:
+                    await process_pcm(tail, generation)
+                if frame_buffer and asr_active:
+                    residual = bytes(frame_buffer)
+                    frame_buffer.clear()
+                    utterance.extend(residual)
+                    await feed_asr(residual, generation)
+                if asr_active:
+                    await finalize("flush", generation)
+                resampler = AudioResampler(source_rate)
+                vad.force_end()
+                pre_roll.clear()
+                frame_buffer.clear()
+                audio_started = False
+                continue
+            pcm16 = resampler.process(payload)
+            if pcm16:
+                await process_pcm(pcm16, generation)
+
+    async def offline_loop() -> None:
+        while True:
+            generation, owner_epoch, owner_asr, streaming_final, pcm = (
+                await offline_queue.get()
+            )
+            if not owns_session():
+                return
+            if generation != input_generation or owner_epoch != session.epoch:
+                continue
+            started = time.monotonic()
+            try:
+                hypothesis = await asyncio.to_thread(
+                    app.state.asr.recognize_final, pcm
+                )
+                if (
+                    generation != input_generation
+                    or owner_epoch != session.epoch
+                    or not owns_session()
+                ):
+                    continue
+                if not hypothesis.text:
+                    continue
+                minimum_confidence = float(
+                    os.getenv("ASR_MIN_FINAL_CONFIDENCE", "0.45")
+                )
+                if (
+                    hypothesis.confidence is not None
+                    and hypothesis.confidence < minimum_confidence
+                ):
+                    await send(
+                        {
+                            "type": "asr_finalized",
+                            "segment_id": streaming_final.segment_id,
+                            "revision": streaming_final.revision,
+                            "corrected": False,
+                            "accepted": False,
+                            "confidence": hypothesis.confidence,
+                            "latency_ms": round(
+                                (time.monotonic() - started) * 1000
+                            ),
+                        }
+                    )
+                    continue
+                revision = owner_asr.revise_final(streaming_final, hypothesis)
+                await accept_asr([revision])
+                await commit_pending("final")
+                if clean_speech(hypothesis.text) != clean_speech(streaming_final.hypothesis):
+                    app.state.metrics["asr_offline_corrections"] += 1
+                await send(
+                    {
+                        "type": "asr_finalized",
+                        "segment_id": revision.segment_id,
+                        "revision": revision.revision,
+                        "corrected": clean_speech(hypothesis.text)
+                        != clean_speech(streaming_final.hypothesis),
+                        "accepted": True,
+                        "confidence": hypothesis.confidence,
+                        "latency_ms": round((time.monotonic() - started) * 1000),
+                    }
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - optional final ASR fallback
+                await send(
+                    {
+                        "type": "warning",
+                        "message": f"offline ASR fallback: {type(exc).__name__}",
+                    }
+                )
 
     async def commit_loop() -> None:
         while True:
@@ -362,18 +919,36 @@ async def ws_endpoint(ws: WebSocket):
         nonlocal \
             latest, \
             asr, \
-            current_cancel, \
             first_pending_at, \
             last_pending_at, \
-            semantic_generation
+            pending_candidate_id, \
+            pending_asr_revision
         cancel_render()
-        semantic_generation += 1
+        cancel_planning()
         latest = None
         wake_render.clear()
+        session.semantic_busy = False
+        session.waiting_text = ""
+        pending_segments.clear()
+        revised_segments.clear()
+        pending_candidate_id = None
+        pending_asr_revision = 0
+        first_pending_at = None
+        last_pending_at = None
+        while not semantic_queue.empty():
+            try:
+                semantic_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
         if operation == "reset":
             session.reset()
             asr = app.state.asr.create_session()
-            pending_parts.clear()
+            while not audio_queue.empty():
+                try:
+                    audio_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+            pending_segments.clear()
             first_pending_at = None
             last_pending_at = None
             while not semantic_queue.empty():
@@ -387,101 +962,246 @@ async def ws_endpoint(ws: WebSocket):
                 await publish_restored(session.restore_published(), "undo_pending")
             else:
                 await publish_restored(session.undo(), "undo")
-
-    async def semantic_loop() -> None:
-        nonlocal latest, warned_planner
-        while True:
-            utterance, utterance_started, generation = await semantic_queue.get()
-            if not owns_session():
-                return
-            planning_epoch = session.epoch
-            prior_pending = session.pending_revision
-            session.revision += 1
-            revision = session.revision
-            session.pending_revision = revision
-            planning_started = time.monotonic()
-            await send({"type": "planning", "revision": revision, "text": utterance})
-            try:
-                plan, warning = await session.planner.plan(
-                    session.current_prompt,
-                    [snapshot.prompt for snapshot in session.snapshots],
-                    utterance,
-                    revision,
-                )
-            except Exception as exc:  # noqa: BLE001 - keep planning worker alive
-                if session.pending_revision == revision:
-                    session.pending_revision = None
-                await send(
-                    {
-                        "type": "error",
-                        "revision": revision,
-                        "message": f"场景理解失败，可继续输入：{type(exc).__name__}",
-                    }
-                )
-                continue
-            if not owns_session():
-                return
-            planning_ms = round((time.monotonic() - planning_started) * 1000)
-            if warning:
-                app.state.metrics["planner_fallbacks"] += 1
-                if not warned_planner:
-                    warned_planner = True
-                    await send(
-                        {"type": "warning", "message": warning, "fallback": "local"}
-                    )
-            if plan is None or plan.operation == "noop":
-                if session.pending_revision == revision:
-                    session.pending_revision = None
-                await send(
-                    {
-                        "type": "noop",
-                        "revision": revision,
-                        "message": "本次指令未产生场景变化或尚未完整，请继续补充描述",
-                    }
-                )
-                continue
-            if planning_epoch != session.epoch:
-                continue
-            if plan.operation in {"reset", "undo"}:
-                if session.pending_revision == revision:
-                    session.pending_revision = prior_pending
-                await apply_control(plan.operation)
-                continue
-            if generation != semantic_generation:
-                if session.pending_revision == revision:
-                    session.pending_revision = None
-                await send(
-                    {
-                        "type": "cancelled",
-                        "revision": revision,
-                        "reason": "newer_utterance",
-                    }
-                )
-                continue
-            session.current_prompt = plan.prompt
-            session.touch()
-            cancel_render()
-            latest = (
-                session.epoch,
-                plan,
-                time.monotonic(),
-                utterance_started,
-                planning_ms,
-            )
-            wake_render.set()
+        elif operation == "stop":
+            session.epoch += 1
+            session.pending_revision = None
+            session.resume_pending = False
             await send(
                 {
-                    "type": "scheduled",
-                    "revision": plan.revision,
-                    "operation": plan.operation,
-                    "prompt": plan.prompt,
-                    "source": plan.source,
-                    "planning_ms": planning_ms,
+                    "type": "noop",
+                    "revision": session.revision,
+                    "message": "已停止生成，保留当前场景",
                 }
             )
 
+    async def semantic_loop() -> None:
+        nonlocal latest, warned_planner, planning_task
+        while True:
+            item = await semantic_queue.get()
+            if not owns_session():
+                return
+            planning_epoch = session.epoch
+            live_version = session.scene.version
+            revoked_ids: list[str] = []
+            if item.revised_segments:
+                base, revoked_ids = session.semantic_ledger.preview_revoke(
+                    item.revised_segments
+                )
+            else:
+                base = session.scene.clone()
+            combined = session.waiting_text + item.text
+            session.semantic_busy = True
+            planning_started = time.monotonic()
+            request_revision = session.revision + 1
+            await send(
+                {"type": "planning", "revision": request_revision, "text": combined}
+            )
+            try:
+                owner_task = asyncio.create_task(session.planner.plan(base, combined))
+                planning_task = owner_task
+                try:
+                    decision = await owner_task
+                except asyncio.CancelledError:
+                    if asyncio.current_task().cancelling():
+                        raise
+                    session.semantic_ledger.discard(
+                        item.transaction_id, "superseded"
+                    )
+                    trace("planning_discarded", reason="newer ASR revision")
+                    continue
+                finally:
+                    if planning_task is owner_task:
+                        planning_task = None
+                if not owns_session():
+                    return
+                if (
+                    session.epoch != planning_epoch
+                    or session.scene.version != live_version
+                ):
+                    trace("planning_discarded", reason="scene changed during planning")
+                    continue
+                planning_ms = round((time.monotonic() - planning_started) * 1000)
+                trace(
+                    "planning",
+                    cleaned=combined,
+                    source=decision.source,
+                    status=decision.status,
+                    operations=[vars(op) for op in decision.operations],
+                    base_version=base.version,
+                    planning_ms=planning_ms,
+                    warning=decision.warning,
+                    transaction_id=item.transaction_id,
+                    revoked_transactions=revoked_ids,
+                )
+                if decision.warning:
+                    app.state.metrics["planner_fallbacks"] += 1
+                    if not warned_planner:
+                        warned_planner = True
+                        await send(
+                            {
+                                "type": "warning",
+                                "message": decision.warning,
+                                "fallback": "local",
+                            }
+                        )
+                if decision.status in {"undo", "reset", "stop"}:
+                    session.semantic_ledger.discard(item.transaction_id)
+                    await apply_control(decision.status)
+                    continue
+                if decision.status == "wait":
+                    # Never trust a model to rewrite the user's pending clause.
+                    session.semantic_ledger.discard(item.transaction_id, "waiting")
+                    session.waiting_text = combined[-4000:]
+                    await send(
+                        {
+                            "type": "semantic",
+                            "status": "wait",
+                            "text": combined,
+                            "transaction_id": item.transaction_id,
+                            "scene_version": session.scene.version,
+                        }
+                    )
+                    await send(
+                        {
+                            "type": "noop",
+                            "revision": session.revision,
+                            "message": "等待补全描述，请继续说",
+                            "status": "wait",
+                        }
+                    )
+                    continue
+                session.waiting_text = ""
+                candidate = base.apply(decision.operations)
+                if (
+                    decision.status == "noop"
+                    or candidate.semantic_dict() == base.semantic_dict()
+                ):
+                    session.semantic_ledger.discard(item.transaction_id)
+                    if revoked_ids:
+                        candidate = session.semantic_ledger.revoke(revoked_ids)
+                        trace(
+                            "semantic_revoked",
+                            transaction_ids=revoked_ids,
+                            replacement_transaction=item.transaction_id,
+                        )
+                    if candidate.semantic_dict() != session.scene.semantic_dict():
+                        decision = type(decision)(
+                            "apply",
+                            (),
+                            source="asr_revision",
+                        )
+                    else:
+                        await send(
+                            {
+                                "type": "noop",
+                                "revision": session.revision,
+                                "message": "场景没有变化，已保留当前画面",
+                            }
+                        )
+                        continue
+                else:
+                    if revoked_ids:
+                        session.semantic_ledger.revoke(revoked_ids)
+                        trace(
+                            "semantic_revoked",
+                            transaction_ids=revoked_ids,
+                            replacement_transaction=item.transaction_id,
+                        )
+                    transaction = session.semantic_ledger.commit(
+                        item.transaction_id,
+                        decision.operations,
+                        decision.source,
+                        base,
+                        candidate,
+                    )
+                    trace(
+                        "semantic_committed",
+                        transaction_id=transaction.transaction_id,
+                        segment_ids=list(transaction.segment_ids),
+                        asr_revision=transaction.asr_revision,
+                    )
+                    compacted = session.semantic_ledger.compact(ledger_limit, 50)
+                    if compacted:
+                        app.state.metrics["ledger_compactions"] += compacted
+                if revoked_ids:
+                    await send(
+                        {
+                            "type": "semantic",
+                            "status": "revoked",
+                            "text": combined,
+                            "transaction_id": item.transaction_id,
+                            "revoked_transactions": revoked_ids,
+                            "scene_version": base.version,
+                        }
+                    )
+                # Commit semantics in order, independent of GPU publication.
+                # Newer queued utterances build on this accepted scene.
+                session.scene = candidate
+                session.revision += 1
+                session.pending_revision = session.revision
+                session.resume_pending = True
+                session.current_prompt = candidate.compile()
+                session.touch()
+                cancel_render()
+                plan = RenderPlan(
+                    session.revision,
+                    "edit" if session.previous_img is not None else "generate",
+                    session.current_prompt,
+                    combined,
+                    source=decision.source,
+                )
+                latest = (
+                    session.epoch,
+                    plan,
+                    time.monotonic(),
+                    item.started_at,
+                    planning_ms,
+                )
+                wake_render.set()
+                trace(
+                    "scene_accepted",
+                    scene_version=candidate.version,
+                    prompt=plan.prompt,
+                    transaction_id=item.transaction_id,
+                )
+                await send(
+                    {
+                        "type": "semantic",
+                        "status": "accepted",
+                        "text": combined,
+                        "transaction_id": item.transaction_id,
+                        "revoked_transactions": revoked_ids,
+                        "scene_version": candidate.version,
+                        "scene": candidate.to_dict(),
+                    }
+                )
+                await send(
+                    {
+                        "type": "scheduled",
+                        "revision": plan.revision,
+                        "operation": plan.operation,
+                        "prompt": plan.prompt,
+                        "source": plan.source,
+                        "planning_ms": planning_ms,
+                    }
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - keep worker alive
+                session.semantic_ledger.discard(item.transaction_id, "failed")
+                trace("planning_error", error=type(exc).__name__)
+                await send(
+                    {
+                        "type": "error",
+                        "message": f"场景理解失败，可继续输入：{type(exc).__name__}",
+                    }
+                )
+            finally:
+                if owns_session() and session.epoch == planning_epoch:
+                    session.semantic_busy = False
+
     async def render_loop() -> None:
-        nonlocal current_cancel, last_attempted_revision
+        nonlocal last_attempted_revision
         while True:
             await wake_render.wait()
             wake_render.clear()
@@ -495,10 +1215,10 @@ async def ws_endpoint(ws: WebSocket):
                 continue
             last_attempted_revision = plan.revision
             token = threading.Event()
-            current_cancel = token
             session.render_cancel = token
             # Capture the formal reference once for both stages.
             reference = session.previous_img if plan.operation == "edit" else None
+            job_scene = session.scene.clone()
 
             def valid(token=token, item=item, job_epoch=job_epoch) -> bool:
                 return (
@@ -513,7 +1233,12 @@ async def ws_endpoint(ws: WebSocket):
                     if stage == "final" and progressive:
                         # No final rendering while speaking or while newer semantics
                         # are pending. A new utterance cancels this candidate.
-                        while speaking or pending_parts or not semantic_queue.empty():
+                        while (
+                            speaking
+                            or pending_segments
+                            or not semantic_queue.empty()
+                            or session.semantic_busy
+                        ):
                             if not valid():
                                 raise RenderCancelled("new speech or scene")
                             await asyncio.sleep(0.02)
@@ -530,6 +1255,12 @@ async def ws_endpoint(ws: WebSocket):
                         else int(os.getenv("IMAGE_HEIGHT", "768"))
                     )
                     started_at = time.monotonic()
+                    trace(
+                        "render_started",
+                        render_revision=plan.revision,
+                        render_stage=stage,
+                        scene_version=job_scene.version,
+                    )
                     await send(
                         {
                             "type": "working",
@@ -605,14 +1336,24 @@ async def ws_endpoint(ws: WebSocket):
                     if stage == "final":
                         session.previous_img = image
                         session.pending_revision = None
+                        session.resume_pending = False
                         session.snapshots.append(
-                            Snapshot(plan.revision, plan.prompt, image)
+                            Snapshot(plan.revision, plan.prompt, image, job_scene)
                         )
                         session.snapshots[:] = session.snapshots[-10:]
                         session.touch()
                         app.state.metrics["generated"] += 1
+                    trace(
+                        "image_published",
+                        render_revision=plan.revision,
+                        render_stage=stage,
+                        scene_version=job_scene.version,
+                        render_ms=render_ms,
+                        encode_ms=payload["encode_ms"],
+                    )
                     await send(payload)
             except RenderCancelled:
+                trace("render_cancelled", render_revision=plan.revision)
                 app.state.metrics["cancelled"] += 1
                 await send(
                     {
@@ -622,6 +1363,11 @@ async def ws_endpoint(ws: WebSocket):
                     }
                 )
             except Exception as exc:  # noqa: BLE001 - model boundary
+                trace(
+                    "render_error",
+                    render_revision=plan.revision,
+                    error=type(exc).__name__,
+                )
                 app.state.metrics["failed"] += 1
                 await send(
                     {
@@ -632,13 +1378,12 @@ async def ws_endpoint(ws: WebSocket):
             finally:
                 if session.pending_revision == plan.revision:
                     session.pending_revision = None
-                if current_cancel is token:
-                    current_cancel = None
                 if session.render_cancel is token:
                     session.render_cancel = None
 
     tasks = [
         asyncio.create_task(audio_loop()),
+        asyncio.create_task(offline_loop()),
         asyncio.create_task(commit_loop()),
         asyncio.create_task(semantic_loop()),
         asyncio.create_task(render_loop()),
@@ -650,7 +1395,11 @@ async def ws_endpoint(ws: WebSocket):
             "sample_rate": 16_000,
             "session_id": session_id,
             "restored": restored,
-            "llm_configured": session.planner.cloud.enabled,
+            "llm_configured": session.planner.enabled,
+            "audio_config_required": True,
+            "audio_protocol": "ddpcm-v1",
+            "max_client_buffer_bytes": 524_288,
+            "two_pass_ready": getattr(app.state.asr, "two_pass_ready", False),
         }
     )
     state_payload = {
@@ -660,10 +1409,36 @@ async def ws_endpoint(ws: WebSocket):
         "transcript": session.transcript,
         "prompt": session.current_prompt,
         "revision": session.revision,
+        "scene": session.scene.to_dict(),
+        "pending_text": session.waiting_text,
+        "diagnostics": list(session.diagnostics),
+        "semantic_transactions": session.semantic_ledger.recent(),
+        "published_revision": session.snapshots[-1].revision
+        if session.snapshots
+        else -1,
     }
     if session.previous_img is not None:
         state_payload["png_base64"] = await _png_base64(session.previous_img)
     await send(state_payload)
+    if (
+        session.resume_pending
+        and session.current_prompt
+        and (
+            not session.snapshots
+            or session.scene.semantic_dict()
+            != session.snapshots[-1].scene.semantic_dict()
+        )
+    ):
+        plan = RenderPlan(
+            session.revision,
+            "edit" if session.previous_img is not None else "generate",
+            session.current_prompt,
+            "恢复尚未完成的场景",
+            source="recovery",
+        )
+        session.pending_revision = session.revision
+        latest = (session.epoch, plan, time.monotonic(), time.monotonic(), 0)
+        wake_render.set()
 
     try:
         while True:
@@ -676,16 +1451,36 @@ async def ws_endpoint(ws: WebSocket):
             if incoming.get("type") == "websocket.disconnect":
                 break
             if incoming.get("bytes") is not None:
-                pcm = incoming["bytes"]
-                if len(pcm) > 128_000:
+                frame = incoming["bytes"]
+                if len(frame) > 128_000:
                     await send({"type": "error", "message": "audio frame too large"})
                     continue
+                if not audio_configured:
+                    await send(
+                        {
+                            "type": "audio_config_required",
+                            "audio_protocol": "ddpcm-v1",
+                        }
+                    )
+                    continue
+                try:
+                    epoch, sequence, pcm = unpack_audio_frame(frame)
+                except ValueError as exc:
+                    await require_audio_resync(str(exc))
+                    continue
+                if epoch != configured_epoch or sequence != expected_audio_sequence:
+                    await require_audio_resync("audio sequence discontinuity")
+                    continue
+                expected_audio_sequence += 1
                 try:
                     audio_started = True
-                    audio_queue.put_nowait(("audio", pcm))
+                    audio_queue.put_nowait(
+                        (input_generation, "audio", pcm, configured_rate)
+                    )
+                    app.state.metrics["audio_frames"] += 1
                 except asyncio.QueueFull:
                     app.state.metrics["audio_overruns"] += 1
-                    await send({"type": "warning", "message": "audio queue overrun"})
+                    await require_audio_resync("audio queue overrun")
             elif incoming.get("text") is not None:
                 try:
                     message = json.loads(incoming["text"])
@@ -696,35 +1491,65 @@ async def ws_endpoint(ws: WebSocket):
                     fmt = str(message.get("format", "s16le")).lower()
                     try:
                         channels = int(message.get("channels", 1))
+                        stream_epoch = int(message.get("stream_epoch", -1))
+                        source_rate = int(message.get("sample_rate", 0))
                     except (TypeError, ValueError):
                         channels = 0
-                    if fmt != "s16le" or channels != 1:
+                        stream_epoch = -1
+                        source_rate = 0
+                    if (
+                        fmt != "s16le"
+                        or channels != 1
+                        or message.get("audio_protocol") != "ddpcm-v1"
+                    ):
                         await send(
                             {
                                 "type": "error",
-                                "message": "audio_config requires mono s16le PCM",
+                                "message": "audio_config requires ddpcm-v1 mono s16le PCM",
                             }
                         )
-                    elif audio_started or not audio_queue.empty():
+                    elif stream_epoch <= configured_epoch:
                         await send(
                             {
                                 "type": "warning",
-                                "message": "audio_config ignored after audio has started",
+                                "message": "audio_config stream_epoch must increase",
                             }
                         )
                     else:
                         try:
-                            resampler = AudioResampler(
-                                int(message.get("sample_rate", 16_000))
-                            )
+                            AudioResampler(source_rate)
                         except (TypeError, ValueError) as exc:
                             await send({"type": "error", "message": str(exc)})
+                        else:
+                            input_generation += 1
+                            configured_epoch = stream_epoch
+                            configured_rate = source_rate
+                            expected_audio_sequence = 0
+                            audio_configured = True
+                            audio_started = False
+                            while not audio_queue.empty():
+                                try:
+                                    audio_queue.get_nowait()
+                                except asyncio.QueueEmpty:
+                                    break
+                            await audio_queue.put(
+                                (input_generation, "reset", b"", configured_rate)
+                            )
+                            await send(
+                                {
+                                    "type": "audio_configured",
+                                    "stream_epoch": configured_epoch,
+                                    "sample_rate": configured_rate,
+                                }
+                            )
                 elif kind == "text":
                     value = str(message.get("value", ""))[:2000].strip()
                     if value:
-                        semantic_generation += 1
-                        cancel_render()
-                        session.transcript += value
+                        if session.transcript and not session.transcript_segments:
+                            session.transcript_segments["legacy"] = session.transcript
+                        text_key = f"text-{time.time_ns()}"
+                        session.transcript_segments[text_key] = value
+                        trim_transcript()
                         session.touch()
                         await send(
                             {
@@ -733,13 +1558,72 @@ async def ws_endpoint(ws: WebSocket):
                                 "final": True,
                             }
                         )
-                        await semantic_queue.put(
-                            (value, time.monotonic(), semantic_generation)
-                        )
+                        cleaned = clean_speech(value)
+                        trace("text", raw=value, cleaned=cleaned)
+                        if cleaned:
+                            if cleaned in {
+                                "撤销",
+                                "撤销上一步",
+                                "重置",
+                                "清空画布",
+                                "停止",
+                                "停止生成",
+                            }:
+                                await apply_control(
+                                    "undo"
+                                    if cleaned.startswith("撤销")
+                                    else "reset"
+                                    if cleaned in {"重置", "清空画布"}
+                                    else "stop"
+                                )
+                            else:
+                                combined = session.waiting_text + cleaned
+                                transaction = session.semantic_ledger.new_candidate(
+                                    session.scene,
+                                    combined,
+                                    reason="text",
+                                )
+                                await send(
+                                    {
+                                        "type": "semantic",
+                                        "status": "candidate",
+                                        "text": combined,
+                                        "stability": "text",
+                                        "transaction": transaction.to_dict(),
+                                        "scene_version": session.scene.version,
+                                    }
+                                )
+                                await enqueue_semantic(
+                                    SemanticInput(
+                                        cleaned,
+                                        time.monotonic(),
+                                        transaction.transaction_id,
+                                        reason="text",
+                                    )
+                                )
+                        else:
+                            await send(
+                                {
+                                    "type": "noop",
+                                    "revision": session.revision,
+                                    "message": "已忽略语气词，画面保持不变",
+                                }
+                            )
                 elif kind == "flush":
-                    await audio_queue.put(("flush", b""))
-                elif kind in {"reset", "undo"}:
+                    if audio_configured:
+                        await audio_queue.put(
+                            (input_generation, "flush", b"", configured_rate)
+                        )
+                elif kind in {"reset", "undo", "stop"}:
                     await apply_control(kind)
+                elif kind == "diagnostics":
+                    await send(
+                        {
+                            "type": "diagnostics",
+                            "records": list(session.diagnostics),
+                            "semantic_transactions": session.semantic_ledger.recent(),
+                        }
+                    )
                 elif kind == "ping":
                     await send({"type": "pong", "time": time.time()})
     except (WebSocketDisconnect, RuntimeError):
@@ -751,7 +1635,7 @@ async def ws_endpoint(ws: WebSocket):
             session.touch()
             cancel_render()
         try:
-            audio_queue.put_nowait(("stop", b""))
+            audio_queue.put_nowait((input_generation, "stop", b"", configured_rate))
         except asyncio.QueueFull:
             pass
         for task in tasks:

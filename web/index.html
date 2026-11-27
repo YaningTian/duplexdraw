@@ -25,6 +25,9 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:13px}.metric{font-size:
   <h4>当前完整场景</h4><pre id="prompt">—</pre><p class="metric" id="stats">—</p></div>
   <div class="panel"><h3>实时画布</h3><img class="image" id="image" alt="等待生成图像"/></div>
 </div>
+<div class="panel"><h4>最近有效语义</h4><div id="semantic">等待描述</div>
+<details><summary>查看场景与处理记录</summary><pre id="scene">—</pre>
+<button id="inspect" class="secondary">刷新处理记录</button><pre id="diagnostics">记录仅在本次服务进程内保存</pre></details></div>
 <div class="panel"><h3>文本控制台</h3><p class="muted">用于无麦克风调试；文本同样经过场景规划、抢占和连续编辑流程。</p>
 <textarea id="text" placeholder="例如：画一只猫坐在草地上 / 把天空改成粉色"></textarea><p><button id="send">发送指令</button></p></div>
 <script>
@@ -32,19 +35,26 @@ const $=id=>document.getElementById(id);
 const sidKey='duplexdraw.session.v2';
 let sessionId=localStorage.getItem(sidKey)||((crypto.randomUUID&&crypto.randomUUID())||Math.random().toString(36).slice(2));
 localStorage.setItem(sidKey,sessionId);
-let ws,ctx,stream,worklet,muteGain,recording=false,retry=1000,pingTimer;
+let ws,ctx,stream,worklet,muteGain,recording=false,retry=1000,pingTimer,streamEpoch=0,audioSequence=0,audioNeedsResync=false,maxBufferedBytes=524288,flushCounter=0,flushWaiters=new Map();
 function setStatus(text,live=false){$('status').textContent=text;$('status').className='badge'+(live?' live':'')}
 let displayedRevision=-1,displayedFinal=false;
 function socketUrl(){const scheme=location.protocol==='https:'?'wss':'ws';return `${scheme}://${location.host}/ws?protocol=2&session_id=${encodeURIComponent(sessionId)}`}
 function sendJson(payload){if(ws&&ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify(payload))}
+function configureAudio(){if(!ctx||!ws||ws.readyState!==WebSocket.OPEN)return;streamEpoch=(streamEpoch+1)>>>0;audioSequence=0;sendJson({type:'audio_config',audio_protocol:'ddpcm-v1',stream_epoch:streamEpoch,sample_rate:ctx.sampleRate,format:'s16le',channels:1,frame_ms:100})}
 function connect(){clearInterval(pingTimer);setStatus('连接中');ws=new WebSocket(socketUrl());ws.binaryType='arraybuffer';
- ws.onopen=()=>{retry=1000;setStatus('已连接',true);$('start').disabled=false;pingTimer=setInterval(()=>sendJson({type:'ping'}),20000)};
+ ws.onopen=()=>{retry=1000;setStatus('已连接',true);$('start').disabled=false;if(recording&&ctx)configureAudio();pingTimer=setInterval(()=>sendJson({type:'ping'}),20000)};
  ws.onclose=()=>{clearInterval(pingTimer);setStatus('连接断开，正在重连');$('start').disabled=true;setTimeout(connect,retry);retry=Math.min(10000,retry*1.7)};
  ws.onmessage=e=>handle(JSON.parse(e.data));}
 function metrics(m){const parts=[];if(m.planning_ms!=null)parts.push(`理解 ${m.planning_ms}ms`);if(m.queue_ms!=null)parts.push(`排队 ${m.queue_ms}ms`);if(m.render_ms!=null)parts.push(`生图 ${m.render_ms}ms`);if(m.end_to_end_ms)parts.push(`端到端 ${m.end_to_end_ms}ms`);return parts.join(' · ')}
 function handle(m){
+ if(m.type==='semantic'){const label=m.status==='candidate'?'候选语义：':m.status==='wait'?'等待补全：':m.status==='revoked'?'已撤销：':'已提交：';$('semantic').textContent=label+m.text;if(m.scene)$('scene').textContent=JSON.stringify(m.scene,null,2)}
+ if(m.type==='diagnostics')$('diagnostics').textContent=JSON.stringify({records:m.records,semantic_transactions:m.semantic_transactions||[]},null,2);
  if(m.type==='ready'){sessionId=m.session_id;localStorage.setItem(sidKey,sessionId);$('session').textContent=`会话 ${sessionId.slice(0,12)} · ${m.mock?'MOCK':'真实模型'} · ${m.llm_configured?'云端语义':'本地语义降级'}`;setStatus(recording?'持续聆听中':(m.restored?'会话已恢复':'已就绪'),true)}
- if(m.type==='session_state'){$('transcript').textContent=m.transcript||'（尚无文字）';$('prompt').textContent=m.prompt||'—';if(m.png_base64)$('image').src='data:image/png;base64,'+m.png_base64}
+ if(m.type==='ready'&&m.max_client_buffer_bytes)maxBufferedBytes=m.max_client_buffer_bytes;
+ if(m.type==='audio_resync_required'||m.type==='audio_config_required'){audioNeedsResync=false;if(recording&&ctx)configureAudio();$('stats').textContent='音频流已重新同步：'+(m.reason||'需要重新配置')}
+ if(m.type==='asr_finalizing')$('stats').textContent='正在进行第二遍语音确认…';
+ if(m.type==='asr_finalized')$('stats').textContent=`最终语音已确认${m.corrected?'，已修正识别':''} · ${m.latency_ms}ms`;
+ if(m.type==='session_state'){displayedRevision=m.published_revision??-1;displayedFinal=!!m.png_base64;$('transcript').textContent=m.transcript||'（尚无文字）';$('prompt').textContent=m.prompt||'—';$('scene').textContent=JSON.stringify(m.scene||{},null,2);$('diagnostics').textContent=JSON.stringify({records:m.diagnostics||[],semantic_transactions:m.semantic_transactions||[]},null,2);$('semantic').textContent=m.pending_text?'等待补全：'+m.pending_text:'等待描述';if(m.png_base64)$('image').src='data:image/png;base64,'+m.png_base64;else $('image').removeAttribute('src')}
  if(m.type==='speech_start')setStatus(m.interrupted_render?'检测到讲话，已中断旧生成':'正在聆听',true);
  if(m.type==='speech_end')setStatus('话语结束，正在确认文字',true);
  if(m.type==='transcript')$('transcript').textContent=m.text||'（尚无文字）';
@@ -55,19 +65,21 @@ function handle(m){
  if(m.type==='working'){setStatus(m.stage==='preview'?'正在生成快速预览':'正在生成最终画面（仍可继续讲话）',true);$('stats').textContent=`正在生成版本 ${m.revision} · ${m.stage==='preview'?'预览':'最终图'}…`}
  if(m.type==='cancelled'){setStatus('旧生成已取消，等待最新指令',true);$('stats').textContent=`已抢占版本 ${m.revision}`}
  if(m.type==='image'){if(!m.restored&&(m.revision<displayedRevision||(m.revision===displayedRevision&&displayedFinal&&m.stage==='preview')))return;displayedRevision=m.revision;displayedFinal=m.stage!=='preview';$('image').src=`data:${m.mime_type||'image/png'};base64,${m.image_base64||m.png_base64}`;$('prompt').textContent=m.prompt||'—';$('stats').textContent=`版本 ${m.revision} · ${metrics(m)}`;setStatus(m.stage==='preview'?'预览，正在完善':(recording?'持续聆听中':'画面已更新'),true)}
- if(m.type==='reset_done'){$('transcript').textContent='（尚无文字）';$('prompt').textContent='—';$('image').removeAttribute('src');$('stats').textContent=m.reason==='undo'?'已撤销至空画布':'已重置'}
+ if(m.type==='reset_done'){$('transcript').textContent='（尚无文字）';$('prompt').textContent='—';$('image').removeAttribute('src');$('semantic').textContent='等待描述';$('scene').textContent='{}';$('stats').textContent=m.reason==='undo'?'已撤销至空画布':'已重置'}
  if(m.type==='warning'){$('stats').textContent='提示：'+m.message;console.warn(m.message)}
  if(m.type==='error'){$('stats').textContent='错误：'+m.message;setStatus('发生错误');console.error(m.message)}
 }
-function floatToPCM(samples){const out=new Int16Array(samples.length);for(let i=0;i<samples.length;i++)out[i]=Math.max(-32768,Math.min(32767,Math.round(samples[i]*32767)));return out.buffer}
+function sendAudio(samples){if(!recording||!ws||ws.readyState!==WebSocket.OPEN)return;if(ws.bufferedAmount>maxBufferedBytes){audioNeedsResync=true;return}if(audioNeedsResync){configureAudio();audioNeedsResync=false}const frame=new ArrayBuffer(16+samples.length*2),view=new DataView(frame);view.setUint8(0,68);view.setUint8(1,68);view.setUint8(2,86);view.setUint8(3,49);view.setUint32(4,streamEpoch,true);view.setUint32(8,audioSequence++,true);view.setUint32(12,samples.length,true);for(let i=0;i<samples.length;i++)view.setInt16(16+i*2,Math.max(-32768,Math.min(32767,Math.round(samples[i]*32767))),true);ws.send(frame)}
+function flushWorklet(){if(!worklet)return Promise.resolve();const requestId=++flushCounter;return new Promise(resolve=>{const timer=setTimeout(()=>{flushWaiters.delete(requestId);resolve()},500);flushWaiters.set(requestId,()=>{clearTimeout(timer);resolve()});worklet.port.postMessage({type:'flush',requestId})})}
 async function start(){if(recording||!ws||ws.readyState!==WebSocket.OPEN)return;try{
  stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
- ctx=new AudioContext();await ctx.audioWorklet.addModule('/static/capture-worklet.js');sendJson({type:'audio_config',sample_rate:ctx.sampleRate,format:'s16le',channels:1});
- worklet=new AudioWorkletNode(ctx,'mic-capture');const src=ctx.createMediaStreamSource(stream);worklet.port.onmessage=e=>{if(recording&&ws.readyState===WebSocket.OPEN)ws.send(floatToPCM(e.data))};
- muteGain=ctx.createGain();muteGain.gain.value=0;src.connect(worklet);worklet.connect(muteGain);muteGain.connect(ctx.destination);recording=true;$('start').disabled=true;$('stop').disabled=false;setStatus('持续聆听中',true);
+ ctx=new AudioContext();await ctx.resume();await ctx.audioWorklet.addModule('/static/capture-worklet.js');
+ worklet=new AudioWorkletNode(ctx,'mic-capture');const src=ctx.createMediaStreamSource(stream);worklet.port.onmessage=e=>{const m=e.data||{};if(m.type==='audio')sendAudio(m.data);if(m.type==='flushed'){const done=flushWaiters.get(m.requestId);flushWaiters.delete(m.requestId);if(done)done()}};
+ muteGain=ctx.createGain();muteGain.gain.value=0;src.connect(worklet);worklet.connect(muteGain);muteGain.connect(ctx.destination);recording=true;configureAudio();$('start').disabled=true;$('stop').disabled=false;setStatus('持续聆听中',true);
  }catch(e){setStatus('麦克风启用失败');alert('无法启用麦克风：'+e.message)}}
-async function stop(){recording=false;$('start').disabled=false;$('stop').disabled=true;if(stream)stream.getTracks().forEach(t=>t.stop());if(ctx)await ctx.close();ctx=null;stream=null;sendJson({type:'flush'});setStatus('已停止，正在处理尾部语音',true)}
+async function stop(){if(!recording)return;$('stop').disabled=true;await flushWorklet();sendJson({type:'flush'});recording=false;if(stream)stream.getTracks().forEach(t=>t.stop());if(ctx)await ctx.close();ctx=null;stream=null;worklet=null;$('start').disabled=false;setStatus('已停止，正在处理尾部语音',true)}
 $('start').onclick=start;$('stop').onclick=stop;$('undo').onclick=()=>sendJson({type:'undo'});$('reset').onclick=()=>sendJson({type:'reset'});
+$('inspect').onclick=()=>sendJson({type:'diagnostics'});
 $('send').onclick=()=>{const value=$('text').value.trim();if(value){sendJson({type:'text',value});$('text').value=''}};
 $('text').addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter')$('send').click()});
 connect();

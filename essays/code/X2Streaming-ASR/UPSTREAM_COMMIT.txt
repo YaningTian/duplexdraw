@@ -1,0 +1,4 @@
+Upstream: https://github.com/X-Square-Robot/X2Streaming-ASR
+Commit: 8d671e91352830736043a16d55a006cef8808da0
+Copied: 2026-11-27
+Excluded: .git directory and MP4 demo media
