@@ -12,8 +12,10 @@ import struct
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +27,7 @@ from .audio import AudioResampler, VoiceActivitySegmenter
 from .engines import (
     ASRResult,
     ASRSession,
+    CHUNK_SAMPLES,
     ImageRenderer,
     RenderCancelled,
     StreamingASR,
@@ -58,8 +61,19 @@ def unpack_audio_frame(frame: bytes) -> tuple[int, int, bytes]:
     return epoch, sequence, pcm
 
 
-async def _png_base64(image) -> str:
-    data = await asyncio.to_thread(image_to_png_bytes, image)
+async def _run_in_executor(executor, function, *args):
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(executor, partial(function, *args))
+
+
+def _feed_and_flush(asr: ASRSession, pcm: bytes) -> list[ASRResult]:
+    results = asr.feed(pcm) if pcm else []
+    results.extend(asr.flush())
+    return results
+
+
+async def _png_base64(image, executor=None) -> str:
+    data = await _run_in_executor(executor, image_to_png_bytes, image)
     return base64.b64encode(data).decode("ascii")
 
 
@@ -177,6 +191,11 @@ def _new_metrics() -> dict[str, int]:
         "audio_frames": 0,
         "audio_resyncs": 0,
         "asr_offline_corrections": 0,
+        "asr_stream_dispatches": 0,
+        "asr_stream_inference_ms": 0,
+        "asr_offline_dispatches": 0,
+        "asr_offline_inference_ms": 0,
+        "image_dispatches": 0,
         "semantic_queue_compactions": 0,
         "ledger_compactions": 0,
     }
@@ -187,9 +206,22 @@ async def lifespan(app: FastAPI):
     app.state.started_at = time.time()
     app.state.metrics = _new_metrics()
     app.state.sessions: dict[str, SessionState] = {}
-    app.state.asr = await asyncio.to_thread(StreamingASR)
-    app.state.renderer = await asyncio.to_thread(ImageRenderer)
-    await asyncio.to_thread(app.state.renderer.prepare)
+    app.state.streaming_asr_executor = ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="duplexdraw-streaming-asr"
+    )
+    app.state.offline_asr_executor = ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="duplexdraw-offline-asr"
+    )
+    app.state.image_executor = ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="duplexdraw-image"
+    )
+    app.state.asr = await _run_in_executor(
+        app.state.streaming_asr_executor, StreamingASR
+    )
+    app.state.renderer = await _run_in_executor(
+        app.state.image_executor, ImageRenderer
+    )
+    await _run_in_executor(app.state.image_executor, app.state.renderer.prepare)
     ttl = float(os.getenv("SESSION_TTL_SECONDS", "1800"))
 
     async def reap_sessions() -> None:
@@ -210,9 +242,15 @@ async def lifespan(app: FastAPI):
     finally:
         reaper.cancel()
         await asyncio.gather(reaper, return_exceptions=True)
+        for executor in (
+            app.state.streaming_asr_executor,
+            app.state.offline_asr_executor,
+            app.state.image_executor,
+        ):
+            executor.shutdown(wait=True, cancel_futures=True)
 
 
-app = FastAPI(title="DuplexDraw", version="2.4.0", lifespan=lifespan)
+app = FastAPI(title="DuplexDraw", version="2.5.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=WEB), name="static")
 
 
@@ -489,6 +527,20 @@ async def ws_endpoint(ws: WebSocket):
                         "scene_version": session.scene.version,
                     }
                 )
+                if stability == "incomplete_clause" and reason in {
+                    "silence",
+                    "final",
+                    "flush",
+                    "punctuation",
+                }:
+                    await send(
+                        {
+                            "type": "noop",
+                            "revision": session.revision,
+                            "message": "等待补全描述，请继续说",
+                            "status": "wait",
+                        }
+                    )
                 return
             if (
                 reason == "max_wait"
@@ -674,15 +726,30 @@ async def ws_endpoint(ws: WebSocket):
         pre_roll: deque[bytes] = deque(maxlen=pre_roll_frames)
         frame_buffer = bytearray()
         utterance = bytearray()
+        asr_dispatch_buffer = bytearray()
         asr_active = False
         active_generation = -1
 
         async def feed_asr(data: bytes, generation: int) -> None:
             if not data:
                 return
+            asr_dispatch_buffer.extend(data)
+            byte_count = CHUNK_SAMPLES * 2
+            dispatch_bytes = len(asr_dispatch_buffer) // byte_count * byte_count
+            if not dispatch_bytes:
+                return
+            payload = bytes(asr_dispatch_buffer[:dispatch_bytes])
+            del asr_dispatch_buffer[:dispatch_bytes]
             owner_asr = asr
             owner_epoch = session.epoch
-            results = await asyncio.to_thread(owner_asr.feed, data)
+            started = time.monotonic()
+            results = await _run_in_executor(
+                app.state.streaming_asr_executor, owner_asr.feed, payload
+            )
+            app.state.metrics["asr_stream_dispatches"] += 1
+            app.state.metrics["asr_stream_inference_ms"] += round(
+                (time.monotonic() - started) * 1000
+            )
             if (
                 owner_asr is asr
                 and owner_epoch == session.epoch
@@ -695,7 +762,19 @@ async def ws_endpoint(ws: WebSocket):
             owner_asr = asr
             owner_epoch = session.epoch
             pcm = bytes(utterance)
-            results = await asyncio.to_thread(owner_asr.flush)
+            residual = bytes(asr_dispatch_buffer)
+            asr_dispatch_buffer.clear()
+            started = time.monotonic()
+            results = await _run_in_executor(
+                app.state.streaming_asr_executor,
+                _feed_and_flush,
+                owner_asr,
+                residual,
+            )
+            app.state.metrics["asr_stream_dispatches"] += 1
+            app.state.metrics["asr_stream_inference_ms"] += round(
+                (time.monotonic() - started) * 1000
+            )
             if (
                 owner_asr is not asr
                 or owner_epoch != session.epoch
@@ -739,6 +818,7 @@ async def ws_endpoint(ws: WebSocket):
             )
             pre_roll.clear()
             frame_buffer.clear()
+            asr_dispatch_buffer.clear()
             utterance = bytearray()
             speaking = False
             audio_started = False
@@ -825,8 +905,14 @@ async def ws_endpoint(ws: WebSocket):
                 continue
             started = time.monotonic()
             try:
-                hypothesis = await asyncio.to_thread(
-                    app.state.asr.recognize_final, pcm
+                hypothesis = await _run_in_executor(
+                    app.state.offline_asr_executor,
+                    app.state.asr.recognize_final,
+                    pcm,
+                )
+                app.state.metrics["asr_offline_dispatches"] += 1
+                app.state.metrics["asr_offline_inference_ms"] += round(
+                    (time.monotonic() - started) * 1000
                 )
                 if (
                     generation != input_generation
@@ -906,7 +992,9 @@ async def ws_endpoint(ws: WebSocket):
                 "type": "image",
                 "revision": snapshot.revision,
                 "prompt": snapshot.prompt,
-                "png_base64": await _png_base64(snapshot.image),
+                "png_base64": await _png_base64(
+                    snapshot.image, app.state.image_executor
+                ),
                 "restored": True,
                 "queue_ms": 0,
                 "render_ms": 0,
@@ -1270,7 +1358,8 @@ async def ws_endpoint(ws: WebSocket):
                         }
                     )
                     try:
-                        image = await asyncio.to_thread(
+                        image = await _run_in_executor(
+                            app.state.image_executor,
                             renderer.render,
                             plan.render_prompt,
                             reference,
@@ -1291,7 +1380,8 @@ async def ws_endpoint(ws: WebSocket):
                             pass
                         else:
                             raise
-                        image = await asyncio.to_thread(
+                        image = await _run_in_executor(
+                            app.state.image_executor,
                             renderer.render,
                             plan.render_prompt,
                             reference,
@@ -1304,8 +1394,12 @@ async def ws_endpoint(ws: WebSocket):
                     if not valid():
                         raise RenderCancelled("superseded before encoding")
                     encode_started = time.monotonic()
-                    encoded = await asyncio.to_thread(
-                        image_to_bytes, image, stage == "preview"
+                    app.state.metrics["image_dispatches"] += 1
+                    encoded = await _run_in_executor(
+                        app.state.image_executor,
+                        image_to_bytes,
+                        image,
+                        stage == "preview",
                     )
                     data = base64.b64encode(encoded).decode("ascii")
                     if not valid():

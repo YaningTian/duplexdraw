@@ -44,10 +44,18 @@ COLORS = (
 
 
 def clean_speech(text: str) -> str:
-    # These sounds are unambiguous hesitation tokens in the Chinese interface.
-    # Do not erase pronouns (那个) or letters inside names/English words.
-    text = re.sub(r"[嗯呃]+", "，", text)
-    text = re.sub(r"(^|[，,。\s])额+(?=$|[，,。\s])", r"\1", text)
+    # Remove hesitation phrases only at a standalone boundary or a common
+    # utterance edge. Embedded characters in names remain untouched.
+    filler = r"(?:嗯+|呃+|额+)"
+    text = re.sub(
+        rf"(^|[，,。！？!?\s]){filler}(?=$|[，,。！？!?\s])", r"\1", text
+    )
+    text = re.sub(
+        rf"^{filler}(?=(?:请|帮|给|生成|画|把|改|换|路上|天空|然后|再|我|这个|那个|不要))",
+        "",
+        text,
+    )
+    text = re.sub(rf"(?<=[\w\u4e00-\u9fff]){filler}$", "", text)
     text = re.sub(r"[，,；;]+", "，", text)
     text = re.sub(r"\s+", " ", text)
     return text.strip("，,。！？!? \n")

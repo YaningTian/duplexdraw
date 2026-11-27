@@ -7,14 +7,18 @@ from app.semantics import CommitPolicy, SemanticLedger
 
 
 class CommitPolicyTests(unittest.TestCase):
-    def test_incomplete_timeout_stays_candidate_but_final_can_be_planned(self):
+    def test_incomplete_clause_stays_candidate_at_acoustic_boundaries(self):
         self.assertEqual(
             CommitPolicy.should_plan("天空中飞着", "max_wait"),
             (False, "incomplete_clause"),
         )
         self.assertEqual(
             CommitPolicy.should_plan("天空中飞着", "silence"),
-            (True, "silence"),
+            (False, "incomplete_clause"),
+        )
+        self.assertEqual(
+            CommitPolicy.should_plan("把汽车改成", "final"),
+            (False, "incomplete_clause"),
         )
 
     def test_complete_clause_can_commit_during_continuous_speech(self):

@@ -58,10 +58,10 @@ class CommitPolicy:
     def should_plan(cls, text: str, reason: str) -> tuple[bool, str]:
         if not text:
             return False, "empty"
-        if reason in cls.terminal_reasons:
-            return True, reason
         if incomplete(text):
             return False, "incomplete_clause"
+        if reason in cls.terminal_reasons:
+            return True, reason
         if reason == "max_wait":
             return True, "complete_clause_timeout"
         return False, "collecting"

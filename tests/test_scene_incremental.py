@@ -43,6 +43,11 @@ class SceneTests(unittest.TestCase):
         self.assertIn("量子水晶引擎", state.compile())
         self.assertIn("不要", state.compile())
 
+    def test_cleaning_preserves_embedded_hesitation_characters(self):
+        self.assertEqual(clean_speech("阿呃尔法"), "阿呃尔法")
+        self.assertEqual(clean_speech("嗯帮我画一只猫嗯"), "帮我画一只猫")
+        self.assertEqual(clean_speech("嗯嗯嗯"), "")
+
     def test_incomplete_clause_waits_and_can_be_completed(self):
         state = SceneState()
         decision = local_decision(state, "天空中飞着嗯")
