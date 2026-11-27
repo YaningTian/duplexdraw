@@ -7,7 +7,34 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from typing import ClassVar
 
-from .scene import SceneOperation, SceneState, incomplete, local_decision
+from .scene import (
+    SceneDecision,
+    SceneOperation,
+    SceneState,
+    incomplete,
+    local_decision,
+)
+
+
+def operation_signature(
+    operations: tuple[SceneOperation, ...],
+) -> tuple[tuple[str, str, str, str], ...]:
+    """Return a stable, order-independent identity for a scene patch."""
+
+    def normalize(value: str) -> str:
+        return "".join(value.lower().split()).strip("，,。！？!?；;：:")
+
+    return tuple(
+        sorted(
+            (
+                operation.op,
+                normalize(operation.target),
+                normalize(operation.field),
+                normalize(operation.value),
+            )
+            for operation in operations
+        )
+    )
 
 
 @dataclass
@@ -20,6 +47,10 @@ class SemanticTransaction:
     status: str = "candidate"
     operations: tuple[SceneOperation, ...] = ()
     source: str = "local_candidate"
+    operation_signature: tuple[tuple[str, str, str, str], ...] = ()
+    unresolved_slots: tuple[str, ...] = ()
+    stable_revision_count: int = 0
+    stable_since: float | None = None
     created_at: float = field(default_factory=time.time)
     committed_at: float | None = None
     revoked_at: float | None = None
@@ -41,6 +72,8 @@ class SemanticInput:
     asr_revision: int = 0
     reason: str = ""
     revised_segments: tuple[str, ...] = ()
+    preplanned_decision: SceneDecision | None = None
+    preplanned_ms: int = 0
 
 
 class CommitPolicy:
@@ -100,6 +133,16 @@ class SemanticLedger:
         transaction.asr_revision = asr_revision
         transaction.reason = reason
         transaction.operations = decision.operations
+        signature = operation_signature(decision.operations)
+        if signature and signature == transaction.operation_signature:
+            transaction.stable_revision_count += 1
+        else:
+            transaction.stable_revision_count = 1 if signature else 0
+            transaction.stable_since = time.time() if signature else None
+        transaction.operation_signature = signature
+        transaction.unresolved_slots = (
+            ("incomplete_clause",) if decision.status == "wait" else ()
+        )
         transaction.source = decision.source
         return transaction
 

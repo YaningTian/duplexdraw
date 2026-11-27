@@ -1,6 +1,6 @@
 # DuplexDraw v2 — 全双工语音生图
 
-当前本地版本：2.5.0。当前实现使用 VAD 前置门控、Paraformer 流式首遍与离线二遍纠错、候选/提交/撤销语义事务，以及 FLUX.2 渐进渲染，见 [CHANGELOG.md](CHANGELOG.md)。
+当前本地版本：2.6.0。当前实现使用 VAD 前置门控、Paraformer 流式首遍与离线二遍纠错、候选/提交/撤销语义事务，以及 FLUX.2 渐进渲染，见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 增量语义链路
 
@@ -9,6 +9,8 @@
 final、静音、显式 flush 和标点只构成声学边界；语法上未完整的候选在这些边界仍继续等待。连续讲话达到 `MAX_PENDING_MS` 时也只提交完整候选。“天空中飞着”会等待后续补全，不会因暂时静音触发生图。每项事务绑定 `transaction_id`、`segment_id`、`asr_revision` 和具体场景操作。
 
 首遍 Paraformer 使用明确的 `ASR_OUTPUT_MODE=delta`，保留真实重复词；话语结束后，本地离线 Paraformer 加标点执行第二遍识别。当“白个”修订为“白鸽”时，服务端会替换同一语音段、撤销该段已经提交的旧事务，并重放其他有效事务。低于 `ASR_MIN_FINAL_CONFIDENCE` 的二遍结果不会覆盖首遍文本。
+
+启用二遍识别时，首遍语义只在私有候选中提前规划，不会立即修改正式场景或启动 FLUX。二遍识别与私有规划并行：规范化场景操作签名一致时直接提升已完成规划，不一致时丢弃旧候选并按二遍结果规划。二遍超过 `ASR_FINALIZATION_TIMEOUT_MS` 或失败时回退首遍，避免无限等待。
 
 流式 ASR、离线 ASR 和图像推理分别运行在单工执行器中。VAD 保持 20ms 响应，但 Paraformer 只在累计到完整 600ms 模型块或最终排空时跨线程执行，避免图片任务和大量空线程切换干扰实时识别。`/api/status` 的 metrics 包含各执行通道的调度次数与累计耗时。
 
@@ -174,6 +176,7 @@ SCENE_LLM_TIMEOUT_SECONDS=3
 | `MAX_PENDING_MS` | `2000` | 连续讲话最长语义提交间隔 |
 | `ASR_2PASS` | `1` | 启用本地离线第二遍识别与标点 |
 | `ASR_MIN_FINAL_CONFIDENCE` | `0.45` | 二遍结果覆盖首遍所需最低置信度（模型返回置信度时） |
+| `ASR_FINALIZATION_TIMEOUT_MS` | `1200` | 二遍确认预算；超时后提升首遍私有候选 |
 | `SEMANTIC_QUEUE_MAX` | `8` | 语义队列上限；超限时合并相邻候选 |
 | `RENDER_DEBOUNCE_MS` | `150` | 开始 GPU 任务前合并突发更新 |
 | `SESSION_TTL_SECONDS` | `1800` | 断线会话内存保留时间 |

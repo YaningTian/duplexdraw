@@ -37,7 +37,12 @@ from .engines import (
 )
 from .incremental import IncrementalPlanner
 from .scene import SceneState, clean_speech
-from .semantics import CommitPolicy, SemanticInput, SemanticLedger
+from .semantics import (
+    CommitPolicy,
+    SemanticInput,
+    SemanticLedger,
+    operation_signature,
+)
 
 WEB = Path(__file__).resolve().parent.parent / "web"
 SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
@@ -98,6 +103,14 @@ class RenderPlan:
         if self.operation == "edit" and self.edit_instruction:
             return f"{self.prompt}。本轮编辑：{self.edit_instruction}"
         return self.prompt
+
+
+@dataclass(frozen=True)
+class PrivatePlan:
+    text: str
+    signature: tuple[tuple[str, str, str, str], ...]
+    base_version: int
+    task: asyncio.Task
 
 
 @dataclass
@@ -196,6 +209,11 @@ def _new_metrics() -> dict[str, int]:
         "asr_offline_dispatches": 0,
         "asr_offline_inference_ms": 0,
         "image_dispatches": 0,
+        "semantic_speculations": 0,
+        "semantic_speculation_hits": 0,
+        "semantic_speculation_invalidations": 0,
+        "asr_finalization_timeouts": 0,
+        "stale_candidate_escapes": 0,
         "semantic_queue_compactions": 0,
         "ledger_compactions": 0,
     }
@@ -250,7 +268,7 @@ async def lifespan(app: FastAPI):
             executor.shutdown(wait=True, cancel_futures=True)
 
 
-app = FastAPI(title="DuplexDraw", version="2.5.0", lifespan=lifespan)
+app = FastAPI(title="DuplexDraw", version="2.6.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=WEB), name="static")
 
 
@@ -318,7 +336,7 @@ async def ws_endpoint(ws: WebSocket):
     send_lock = asyncio.Lock()
     audio_queue: asyncio.Queue[tuple[int, str, bytes, int]] = asyncio.Queue(maxsize=40)
     offline_queue: asyncio.Queue[
-        tuple[int, int, ASRSession, ASRResult, bytes]
+        tuple[int, int, ASRSession, ASRResult, bytes, PrivatePlan | None]
     ] = (
         asyncio.Queue(maxsize=8)
     )
@@ -467,7 +485,11 @@ async def ws_endpoint(ws: WebSocket):
         )
         app.state.metrics["semantic_queue_compactions"] += 1
 
-    async def commit_pending(reason: str) -> None:
+    async def commit_pending(
+        reason: str,
+        preplanned_decision=None,
+        preplanned_ms: int = 0,
+    ) -> None:
         nonlocal \
             first_pending_at, \
             last_pending_at, \
@@ -571,6 +593,8 @@ async def ws_endpoint(ws: WebSocket):
                 pending_asr_revision,
                 reason,
                 tuple(revised_segments),
+                preplanned_decision,
+                preplanned_ms,
             )
             pending_segments.clear()
             revised_segments.clear()
@@ -782,13 +806,40 @@ async def ws_endpoint(ws: WebSocket):
             ):
                 return
             await accept_asr(results)
-            await commit_pending(reason)
             final_result = next((value for value in reversed(results) if value.is_final), None)
             if (
                 final_result is not None
                 and pcm
                 and getattr(app.state.asr, "two_pass_ready", False)
             ):
+                private_plan = None
+                transaction = session.semantic_ledger.find(pending_candidate_id)
+                combined = session.waiting_text + clean_speech(
+                    "".join(pending_segments.values())
+                )
+                should_plan, _ = CommitPolicy.should_plan(combined, "final")
+                if (
+                    should_plan
+                    and transaction is not None
+                    and not session.semantic_busy
+                    and semantic_queue.empty()
+                ):
+                    base = session.scene.clone()
+
+                    async def plan_private():
+                        started = time.monotonic()
+                        decision = await session.planner.plan(base, combined)
+                        return decision, round(
+                            (time.monotonic() - started) * 1000
+                        )
+
+                    private_plan = PrivatePlan(
+                        combined,
+                        transaction.operation_signature,
+                        base.version,
+                        asyncio.create_task(plan_private()),
+                    )
+                    app.state.metrics["semantic_speculations"] += 1
                 await send(
                     {
                         "type": "asr_finalizing",
@@ -796,8 +847,17 @@ async def ws_endpoint(ws: WebSocket):
                     }
                 )
                 await offline_queue.put(
-                    (generation, owner_epoch, owner_asr, final_result, pcm)
+                    (
+                        generation,
+                        owner_epoch,
+                        owner_asr,
+                        final_result,
+                        pcm,
+                        private_plan,
+                    )
                 )
+            else:
+                await commit_pending(reason)
             utterance = bytearray()
             asr_active = False
 
@@ -895,20 +955,55 @@ async def ws_endpoint(ws: WebSocket):
                 await process_pcm(pcm16, generation)
 
     async def offline_loop() -> None:
+        async def reusable_plan(
+            private_plan: PrivatePlan | None,
+            required_signature=None,
+        ):
+            if private_plan is None:
+                return None, 0
+            if (
+                private_plan.base_version != session.scene.version
+                or (
+                    required_signature is not None
+                    and private_plan.signature != required_signature
+                )
+            ):
+                app.state.metrics["semantic_speculation_invalidations"] += 1
+                private_plan.task.cancel()
+                return None, 0
+            try:
+                result = await private_plan.task
+                app.state.metrics["semantic_speculation_hits"] += 1
+                return result
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                return None, 0
+            except Exception:
+                return None, 0
+
         while True:
-            generation, owner_epoch, owner_asr, streaming_final, pcm = (
+            generation, owner_epoch, owner_asr, streaming_final, pcm, private_plan = (
                 await offline_queue.get()
             )
             if not owns_session():
                 return
             if generation != input_generation or owner_epoch != session.epoch:
+                if private_plan is not None:
+                    private_plan.task.cancel()
                 continue
             started = time.monotonic()
             try:
-                hypothesis = await _run_in_executor(
-                    app.state.offline_asr_executor,
-                    app.state.asr.recognize_final,
-                    pcm,
+                timeout = float(
+                    os.getenv("ASR_FINALIZATION_TIMEOUT_MS", "1200")
+                ) / 1000
+                hypothesis = await asyncio.wait_for(
+                    _run_in_executor(
+                        app.state.offline_asr_executor,
+                        app.state.asr.recognize_final,
+                        pcm,
+                    ),
+                    timeout=timeout,
                 )
                 app.state.metrics["asr_offline_dispatches"] += 1
                 app.state.metrics["asr_offline_inference_ms"] += round(
@@ -919,8 +1014,12 @@ async def ws_endpoint(ws: WebSocket):
                     or owner_epoch != session.epoch
                     or not owns_session()
                 ):
+                    if private_plan is not None:
+                        private_plan.task.cancel()
                     continue
                 if not hypothesis.text:
+                    decision, planning_ms = await reusable_plan(private_plan)
+                    await commit_pending("final", decision, planning_ms)
                     continue
                 minimum_confidence = float(
                     os.getenv("ASR_MIN_FINAL_CONFIDENCE", "0.45")
@@ -942,10 +1041,19 @@ async def ws_endpoint(ws: WebSocket):
                             ),
                         }
                     )
+                    decision, planning_ms = await reusable_plan(private_plan)
+                    await commit_pending("final", decision, planning_ms)
                     continue
                 revision = owner_asr.revise_final(streaming_final, hypothesis)
                 await accept_asr([revision])
-                await commit_pending("final")
+                transaction = session.semantic_ledger.find(pending_candidate_id)
+                final_signature = (
+                    transaction.operation_signature if transaction is not None else ()
+                )
+                decision, planning_ms = await reusable_plan(
+                    private_plan, final_signature
+                )
+                await commit_pending("final", decision, planning_ms)
                 if clean_speech(hypothesis.text) != clean_speech(streaming_final.hypothesis):
                     app.state.metrics["asr_offline_corrections"] += 1
                 await send(
@@ -963,6 +1071,10 @@ async def ws_endpoint(ws: WebSocket):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - optional final ASR fallback
+                if isinstance(exc, TimeoutError):
+                    app.state.metrics["asr_finalization_timeouts"] += 1
+                decision, planning_ms = await reusable_plan(private_plan)
+                await commit_pending("final", decision, planning_ms)
                 await send(
                     {
                         "type": "warning",
@@ -1085,21 +1197,30 @@ async def ws_endpoint(ws: WebSocket):
                 {"type": "planning", "revision": request_revision, "text": combined}
             )
             try:
-                owner_task = asyncio.create_task(session.planner.plan(base, combined))
-                planning_task = owner_task
-                try:
-                    decision = await owner_task
-                except asyncio.CancelledError:
-                    if asyncio.current_task().cancelling():
-                        raise
-                    session.semantic_ledger.discard(
-                        item.transaction_id, "superseded"
+                if item.preplanned_decision is not None:
+                    decision = item.preplanned_decision
+                    planning_ms = item.preplanned_ms
+                else:
+                    owner_task = asyncio.create_task(
+                        session.planner.plan(base, combined)
                     )
-                    trace("planning_discarded", reason="newer ASR revision")
-                    continue
-                finally:
-                    if planning_task is owner_task:
-                        planning_task = None
+                    planning_task = owner_task
+                    try:
+                        decision = await owner_task
+                    except asyncio.CancelledError:
+                        if asyncio.current_task().cancelling():
+                            raise
+                        session.semantic_ledger.discard(
+                            item.transaction_id, "superseded"
+                        )
+                        trace("planning_discarded", reason="newer ASR revision")
+                        continue
+                    finally:
+                        if planning_task is owner_task:
+                            planning_task = None
+                    planning_ms = round(
+                        (time.monotonic() - planning_started) * 1000
+                    )
                 if not owns_session():
                     return
                 if (
@@ -1108,7 +1229,6 @@ async def ws_endpoint(ws: WebSocket):
                 ):
                     trace("planning_discarded", reason="scene changed during planning")
                     continue
-                planning_ms = round((time.monotonic() - planning_started) * 1000)
                 trace(
                     "planning",
                     cleaned=combined,

@@ -21,20 +21,20 @@ GitHub tag and release exist.
 - [x] Never commit an incomplete clause merely because audio became silent.
 - [x] Remove hesitation phrases conservatively without altering embedded text.
 - [x] Pass the full regression and static validation suite (47 tests).
-- [ ] Push `main`, tag and create the private GitHub release.
+- [x] Push `main`, tag and create the private GitHub release.
 
 Evidence: the local 5.546s Paraformer sample produced its first CPU result in
 977ms and completed streaming inference in 1.59s after model load.
 
 ## Stage 2 — semantic stabilization and two-pass promotion
 
-- Status: pending
+- Status: completed
 - Target: `2.6.0` / `v2.6.0`
-- [ ] Add normalized operation signatures and unresolved-slot state.
-- [ ] Bind private candidates to ASR, scene and connection revisions.
-- [ ] Run final ASR and private planning concurrently.
-- [ ] Promote matching candidates; invalidate divergent or stale candidates.
-- [ ] Guarantee zero stale image publication.
+- [x] Add normalized operation signatures and unresolved-slot state.
+- [x] Bind private candidates to ASR, scene and connection revisions.
+- [x] Run final ASR and private planning concurrently.
+- [x] Promote matching candidates; invalidate divergent or stale candidates.
+- [x] Guarantee zero stale image publication in integration tests.
 - [ ] Push `main`, tag and create the private GitHub release.
 
 ## Stage 3 — pluggable and multilingual recognition

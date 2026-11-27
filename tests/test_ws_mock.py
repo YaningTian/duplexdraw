@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import time
 import unittest
 from unittest.mock import patch
 
@@ -94,7 +95,7 @@ class WebSocketMockTest(unittest.TestCase):
                         break
                 self.assertEqual(recognizer.calls, [])
 
-    def test_offline_second_pass_revises_streaming_transaction(self):
+    def test_offline_second_pass_promotes_only_confirmed_transaction(self):
         class Recognizer:
             two_pass_ready = True
 
@@ -117,9 +118,12 @@ class WebSocketMockTest(unittest.TestCase):
                 ws.send_bytes(pack_audio_frame(1, 0, bytes(19_200)))
                 ws.send_json({"type": "flush"})
                 saw_finalized = False
+                published_prompts = []
                 for _ in range(60):
                     event = ws.receive_json()
                     saw_finalized |= event["type"] == "asr_finalized"
+                    if event["type"] == "image":
+                        published_prompts.append(event["prompt"])
                     if event["type"] == "image" and "上海街道" in event["prompt"]:
                         self.assertNotIn("北京街道", event["prompt"])
                         break
@@ -129,7 +133,53 @@ class WebSocketMockTest(unittest.TestCase):
                 transactions = app.state.sessions[
                     "offline-revision-test"
                 ].semantic_ledger.recent()
-                self.assertTrue(any(t["status"] == "revoked" for t in transactions))
+                committed = [t for t in transactions if t["status"] == "committed"]
+                self.assertEqual(len(committed), 1)
+                self.assertIn("上海", committed[0]["text"])
+                self.assertFalse(any("北京" in prompt for prompt in published_prompts))
+
+    def test_offline_timeout_promotes_streaming_candidate(self):
+        class Recognizer:
+            two_pass_ready = True
+
+            def create_session(self):
+                return ASRSession(self)
+
+            def recognize(self, pcm, cache, is_final):
+                return "北京街道" if not is_final else ""
+
+            def recognize_final(self, pcm):
+                time.sleep(0.05)
+                return FinalASRHypothesis("上海街道。", 0.95)
+
+        old_timeout = os.environ.get("ASR_FINALIZATION_TIMEOUT_MS")
+        os.environ["ASR_FINALIZATION_TIMEOUT_MS"] = "10"
+        try:
+            with patch(
+                "app.server.VoiceActivitySegmenter", AlwaysSpeechSegmenter
+            ), TestClient(app) as client:
+                app.state.asr = Recognizer()
+                with client.websocket_connect(
+                    "/ws?session_id=offline-timeout-test"
+                ) as ws:
+                    ws.receive_json()
+                    ws.receive_json()
+                    configure_audio(ws)
+                    ws.send_bytes(pack_audio_frame(1, 0, bytes(19_200)))
+                    ws.send_json({"type": "flush"})
+                    for _ in range(60):
+                        event = ws.receive_json()
+                        if event["type"] == "image":
+                            self.assertIn("北京街道", event["prompt"])
+                            self.assertNotIn("上海街道", event["prompt"])
+                            break
+                    else:
+                        self.fail("streaming fallback was not promoted")
+        finally:
+            if old_timeout is None:
+                os.environ.pop("ASR_FINALIZATION_TIMEOUT_MS", None)
+            else:
+                os.environ["ASR_FINALIZATION_TIMEOUT_MS"] = old_timeout
 
     def test_cumulative_asr_revision_revokes_committed_segment(self):
         class Recognizer:

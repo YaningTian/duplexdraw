@@ -3,7 +3,7 @@ import unittest
 
 from app.engines import CHUNK_SAMPLES, ASRSession, TranscriptNormalizer
 from app.scene import SceneOperation, SceneState
-from app.semantics import CommitPolicy, SemanticLedger
+from app.semantics import CommitPolicy, SemanticLedger, operation_signature
 
 
 class CommitPolicyTests(unittest.TestCase):
@@ -29,6 +29,26 @@ class CommitPolicyTests(unittest.TestCase):
 
 
 class SemanticLedgerTests(unittest.TestCase):
+    def test_operation_signature_is_order_independent_and_tracks_stability(self):
+        left = (
+            SceneOperation("upsert", "白鸽", "name", "白鸽"),
+            SceneOperation("upsert", "白鸽", "count", "几只"),
+        )
+        right = tuple(reversed(left))
+        self.assertEqual(operation_signature(left), operation_signature(right))
+
+        ledger = SemanticLedger()
+        first = ledger.new_candidate(SceneState(), "天空中飞着几只白鸽", asr_revision=1)
+        same = ledger.new_candidate(
+            SceneState(),
+            "天空中飞着几只白鸽嗯",
+            asr_revision=2,
+            transaction_id=first.transaction_id,
+        )
+        self.assertEqual(same.operation_signature, first.operation_signature)
+        self.assertEqual(same.stable_revision_count, 2)
+        self.assertEqual(same.unresolved_slots, ())
+
     def test_asr_revision_revokes_old_semantics_and_keeps_other_segments(self):
         ledger = SemanticLedger()
         state = SceneState()
