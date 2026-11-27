@@ -79,6 +79,10 @@ retry_command 'funasr/ct-punc' \
   "$HF_BIN" download funasr/ct-punc \
   --local-dir "$MODELS_DIR/ct-punc"
 
+retry_command 'FunAudioLLM/SenseVoiceSmall' \
+  "$HF_BIN" download FunAudioLLM/SenseVoiceSmall \
+  --local-dir "$MODELS_DIR/SenseVoiceSmall"
+
 retry_command 'black-forest-labs/FLUX.2-klein-4B' \
   "$HF_BIN" download black-forest-labs/FLUX.2-klein-4B \
   --local-dir "$MODELS_DIR/flux2-klein-4b"

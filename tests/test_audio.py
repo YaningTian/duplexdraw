@@ -1,6 +1,12 @@
+import struct
 import unittest
 
-from app.audio import FRAME_BYTES, AudioResampler, VoiceActivitySegmenter
+from app.audio import (
+    FRAME_BYTES,
+    AudioQualityTracker,
+    AudioResampler,
+    VoiceActivitySegmenter,
+)
 
 
 class FakeVAD:
@@ -36,6 +42,14 @@ class AudioTests(unittest.TestCase):
         segmenter.feed(voiced)
         self.assertEqual(segmenter.force_end()[0].kind, "speech_end")
         self.assertEqual(segmenter.force_end(), [])
+
+    def test_audio_quality_detects_quiet_and_clipped_input(self):
+        tracker = AudioQualityTracker()
+        tracker.add(struct.pack("<100h", *([10] * 100)))
+        self.assertEqual(tracker.snapshot()["quality"], "too_quiet")
+        tracker.reset()
+        tracker.add(struct.pack("<100h", *([32767] * 100)))
+        self.assertEqual(tracker.snapshot()["quality"], "clipped")
 
 
 if __name__ == "__main__":

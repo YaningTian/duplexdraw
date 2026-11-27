@@ -52,7 +52,39 @@ def configure_audio(ws, epoch=1, sample_rate=16_000):
     assert event["type"] == "audio_configured"
 
 
+def configure_multilingual_audio(ws, language):
+    ws.send_json(
+        {
+            "type": "audio_config",
+            "audio_protocol": "ddpcm-v1",
+            "stream_epoch": 1,
+            "sample_rate": 48_000,
+            "format": "s16le",
+            "channels": 1,
+            "language": language,
+            "capture_settings": {"echo_cancellation": True, "sample_rate": 48_000},
+        }
+    )
+    return ws.receive_json()
+
+
 class WebSocketMockTest(unittest.TestCase):
+    def test_language_and_capture_settings_are_optional_and_validated(self):
+        with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+            ready = ws.receive_json()
+            ws.receive_json()
+            self.assertIn("asr_capabilities", ready)
+            configured = configure_multilingual_audio(ws, "en")
+            self.assertEqual(configured["language"], "en")
+            self.assertTrue(configured["capture_settings"]["echo_cancellation"])
+
+        with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+            ws.receive_json()
+            ws.receive_json()
+            self.assertEqual(
+                configure_multilingual_audio(ws, "xx")["message"],
+                "unsupported ASR language",
+            )
     def test_audio_requires_config_and_detects_sequence_gap(self):
         with TestClient(app) as client, client.websocket_connect("/ws") as ws:
             ready = ws.receive_json()

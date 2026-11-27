@@ -2,6 +2,7 @@ import os
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 os.environ["MOCK_MODE"] = "1"
 os.environ["MOCK_RENDER_STEPS"] = "20"
@@ -19,6 +20,18 @@ from app.engines import (
 
 
 class EngineV2Tests(unittest.TestCase):
+    def test_backend_capabilities_and_language_routing_are_explicit(self):
+        asr = StreamingASR.__new__(StreamingASR)
+        asr.final_model = object()
+        asr.sensevoice_model = object()
+        capabilities = asr.public_capabilities()
+        self.assertEqual(capabilities["paraformer"]["languages"], ["zh"])
+        self.assertFalse(capabilities["sensevoice"]["hotwords"])
+        expected = FinalASRHypothesis("hello", language="en", backend="sensevoice")
+        with patch.object(asr, "_recognize_sensevoice", return_value=expected) as call:
+            self.assertEqual(asr.recognize_final(b"\0\0", "en"), expected)
+        call.assert_called_once_with(b"\0\0", "en")
+
     def test_exact_chunk_finalizes_cache_with_empty_input(self):
         class Recognizer:
             def __init__(self):

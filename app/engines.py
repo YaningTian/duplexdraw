@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import threading
 import time
 import uuid
@@ -38,6 +39,23 @@ class FinalASRHypothesis:
     text: str
     confidence: float | None = None
     timestamps: tuple[tuple[int, int], ...] = ()
+    language: str = ""
+    backend: str = "paraformer"
+    raw_text: str = ""
+
+
+@dataclass(frozen=True)
+class ASRBackendCapabilities:
+    """Machine-readable contract for a final-recognition backend."""
+
+    name: str
+    languages: tuple[str, ...]
+    output_mode: str = "utterance"
+    streaming: bool = False
+    confidence: bool = False
+    timestamps: bool = False
+    hotwords: bool = False
+    revisions: bool = True
 
 
 class TranscriptNormalizer:
@@ -124,6 +142,7 @@ class StreamingASR:
         self.lock = threading.Lock()
         self.final_lock = threading.Lock()
         self.final_model = None
+        self.sensevoice_model = None
         if not self.mock:
             from funasr import AutoModel
 
@@ -172,6 +191,39 @@ class StreamingASR:
                         disable_pbar=True,
                         vad_kwargs={"max_single_segment_time": 30_000},
                     )
+            sensevoice_path = os.getenv(
+                "ASR_SENSEVOICE_MODEL", "/disk/yaningtian/models/SenseVoiceSmall"
+            )
+            sensevoice_enabled = (
+                os.getenv("ASR_2PASS", "1") == "1"
+                and os.getenv("ASR_SENSEVOICE_ENABLED", "1") == "1"
+            )
+            if sensevoice_enabled and self._model_exists(sensevoice_path):
+                try:
+                    self.sensevoice_model = AutoModel(
+                        model=sensevoice_path,
+                        hub=os.getenv("ASR_HUB", "hf"),
+                        device=os.getenv("ASR_SENSEVOICE_DEVICE", "cpu"),
+                        disable_update=True,
+                        disable_pbar=True,
+                    )
+                    if os.getenv("ASR_SENSEVOICE_WARMUP", "1") == "1":
+                        # FunASR's first CPU graph execution is much slower than
+                        # steady state and would otherwise consume the first turn.
+                        self._recognize_sensevoice(bytes(SAMPLE_RATE * 2), "zh")
+                except Exception:  # optional backend must not block Chinese ASR
+                    if os.getenv("ASR_SENSEVOICE_REQUIRED", "0") == "1":
+                        raise
+                    self.sensevoice_model = None
+
+    @staticmethod
+    def _model_exists(path: str) -> bool:
+        if not os.path.isdir(path):
+            return False
+        return any(
+            os.path.isfile(os.path.join(path, filename))
+            for filename in ("model.pt", "model.safetensors", "model.py")
+        )
 
     def create_session(self) -> ASRSession:
         return ASRSession(self)
@@ -195,7 +247,38 @@ class StreamingASR:
 
     @property
     def two_pass_ready(self) -> bool:
-        return self.final_model is not None
+        return self.final_model is not None or self.sensevoice_model is not None
+
+    @property
+    def capabilities(self) -> dict[str, ASRBackendCapabilities]:
+        values = {
+            "streaming_paraformer": ASRBackendCapabilities(
+                "streaming_paraformer", ("zh",), "delta", True
+            )
+        }
+        if self.final_model is not None:
+            values["paraformer"] = ASRBackendCapabilities(
+                "paraformer", ("zh",), confidence=True, timestamps=True
+            )
+        if self.sensevoice_model is not None:
+            values["sensevoice"] = ASRBackendCapabilities(
+                "sensevoice", ("auto", "zh", "en", "yue", "ja", "ko")
+            )
+        return values
+
+    def public_capabilities(self) -> dict[str, dict[str, Any]]:
+        return {
+            name: {
+                "languages": list(value.languages),
+                "output_mode": value.output_mode,
+                "streaming": value.streaming,
+                "confidence": value.confidence,
+                "timestamps": value.timestamps,
+                "hotwords": value.hotwords,
+                "revisions": value.revisions,
+            }
+            for name, value in self.capabilities.items()
+        }
 
     @staticmethod
     def _timestamps(raw: Any) -> tuple[tuple[int, int], ...]:
@@ -228,7 +311,16 @@ class StreamingASR:
                 continue
         return tuple(values)
 
-    def recognize_final(self, pcm: bytes) -> FinalASRHypothesis:
+    def recognize_final(
+        self, pcm: bytes, language: str = "zh", context: tuple[str, ...] = ()
+    ) -> FinalASRHypothesis:
+        del context  # Neither bundled decoder has a verified hotword interface.
+        language = language if language in {"zh", "auto", "en", "yue", "ja", "ko"} else "zh"
+        force_sensevoice = os.getenv("ASR_FINAL_BACKEND", "auto") == "sensevoice"
+        if self.sensevoice_model is not None and (
+            force_sensevoice or language != "zh" or self.final_model is None
+        ):
+            return self._recognize_sensevoice(pcm, language)
         if self.final_model is None or not pcm:
             return FinalASRHypothesis("")
         import numpy as np
@@ -251,6 +343,40 @@ class StreamingASR:
             str(item.get("text", "")).strip(),
             confidence,
             self._result_timestamps(item),
+            "zh",
+            "paraformer",
+            str(item.get("text", "")).strip(),
+        )
+
+    def _recognize_sensevoice(
+        self, pcm: bytes, language: str
+    ) -> FinalASRHypothesis:
+        if self.sensevoice_model is None or not pcm:
+            return FinalASRHypothesis("")
+        import numpy as np
+        from funasr.utils.postprocess_utils import rich_transcription_postprocess
+
+        speech = np.frombuffer(pcm, dtype="<i2").astype("float32") / 32768.0
+        with self.final_lock:
+            result = self.sensevoice_model.generate(
+                input=speech,
+                cache={},
+                language=language,
+                use_itn=True,
+                batch_size_s=60,
+            )
+        item = result[0] if result else {}
+        raw = str(item.get("text", "")).strip()
+        text = rich_transcription_postprocess(raw).strip()
+        detected = language
+        match = re.search(r"<\|([^|]+)\|>", raw)
+        if language == "auto" and match:
+            detected = match.group(1).lower()
+        return FinalASRHypothesis(
+            text=text,
+            language=detected,
+            backend="sensevoice",
+            raw_text=raw,
         )
 
 

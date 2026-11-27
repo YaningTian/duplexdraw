@@ -4,11 +4,57 @@ from __future__ import annotations
 
 import audioop
 import math
+import struct
 from dataclasses import dataclass
 
 TARGET_RATE = 16_000
 FRAME_MS = 20
 FRAME_BYTES = TARGET_RATE * FRAME_MS // 1000 * 2
+
+
+@dataclass
+class AudioQualityTracker:
+    """Small, dependency-free telemetry accumulator for resampled PCM16."""
+
+    samples: int = 0
+    clipped: int = 0
+    square_sum: float = 0.0
+    peak: int = 0
+
+    def add(self, pcm: bytes) -> None:
+        usable = len(pcm) // 2 * 2
+        if not usable:
+            return
+        values = struct.unpack(f"<{usable // 2}h", pcm[:usable])
+        self.samples += len(values)
+        for value in values:
+            magnitude = abs(value)
+            self.peak = max(self.peak, magnitude)
+            self.clipped += magnitude >= 32760
+            self.square_sum += float(value) * value
+
+    def snapshot(self) -> dict[str, float | int | str]:
+        rms = math.sqrt(self.square_sum / self.samples) if self.samples else 0.0
+        clip_ratio = self.clipped / self.samples if self.samples else 0.0
+        if self.samples == 0:
+            quality = "empty"
+        elif clip_ratio >= 0.01:
+            quality = "clipped"
+        elif rms < 120:
+            quality = "too_quiet"
+        else:
+            quality = "ok"
+        return {
+            "samples": self.samples,
+            "rms": round(rms, 1),
+            "peak": self.peak,
+            "clip_ratio": round(clip_ratio, 5),
+            "quality": quality,
+        }
+
+    def reset(self) -> None:
+        self.samples = self.clipped = self.peak = 0
+        self.square_sum = 0.0
 
 
 class AudioResampler:

@@ -35,18 +35,18 @@ Evidence: the local 5.546s Paraformer sample produced its first CPU result in
 - [x] Run final ASR and private planning concurrently.
 - [x] Promote matching candidates; invalidate divergent or stale candidates.
 - [x] Guarantee zero stale image publication in integration tests.
-- [ ] Push `main`, tag and create the private GitHub release.
+- [x] Push `main`, tag and create the private GitHub release.
 
 ## Stage 3 — pluggable and multilingual recognition
 
-- Status: pending
+- Status: completed
 - Target: `2.7.0` / `v2.7.0`
-- [ ] Add explicit ASR backend capabilities and compatibility mapping.
-- [ ] Integrate local SenseVoiceSmall final recognition for zh/en/ja/ko/yue.
-- [ ] Add optional language and actual capture settings to protocol v2.
-- [ ] Add audio-quality telemetry and conservative context handling.
-- [ ] Add a timeout-bounded optional turn-state provider with rule fallback.
-- [ ] Push `main`, tag and create the private GitHub release.
+- [x] Add explicit ASR backend capabilities and compatibility mapping.
+- [x] Integrate local SenseVoiceSmall final recognition for zh/en/ja/ko/yue.
+- [x] Add optional language and actual capture settings to protocol v2.
+- [x] Add audio-quality telemetry and conservative context handling.
+- [x] Add a timeout-bounded optional turn-state provider with rule fallback.
+- [x] Push `main`, tag and create the private GitHub release.
 
 ## Invariants
 

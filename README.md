@@ -1,6 +1,6 @@
 # DuplexDraw v2 — 全双工语音生图
 
-当前本地版本：2.6.0。当前实现使用 VAD 前置门控、Paraformer 流式首遍与离线二遍纠错、候选/提交/撤销语义事务，以及 FLUX.2 渐进渲染，见 [CHANGELOG.md](CHANGELOG.md)。
+当前本地版本：2.7.0。当前实现使用 VAD 前置门控、Paraformer 流式首遍、Paraformer/SenseVoice 多语言二遍纠错、候选/提交/撤销语义事务，以及 FLUX.2 渐进渲染，见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 增量语义链路
 
@@ -96,7 +96,7 @@ PYTHON_BIN=.venv/bin/python bash scripts/run_local.sh
 - `/disk/yaningtian/models/ct-punc`
 - `/disk/yaningtian/models/flux2-klein-4b`
 
-如模型尚未下载，可前台执行 `bash scripts/download_models.sh`，或用 `bash scripts/start_download_tmux.sh` 在 tmux 中下载。该脚本下载流式/离线 Paraformer、VAD、标点与 FLUX.2 模型。
+如模型尚未下载，可前台执行 `bash scripts/download_models.sh`，或用 `bash scripts/start_download_tmux.sh` 在 tmux 中下载。该脚本下载流式/离线 Paraformer、VAD、标点、SenseVoiceSmall 与 FLUX.2 模型。
 
 FLUX.2 所需的当前 Diffusers 版本要求 Python 3.11。先创建独立环境，并根据 NVIDIA 驱动安装兼容的 CUDA PyTorch，再安装项目依赖：
 
@@ -119,6 +119,7 @@ ASR_2PASS=1
 ASR_FINAL_MODEL=/disk/yaningtian/models/paraformer-zh
 ASR_FINAL_VAD_MODEL=/disk/yaningtian/models/fsmn-vad
 ASR_PUNC_MODEL=/disk/yaningtian/models/ct-punc
+ASR_SENSEVOICE_MODEL=/disk/yaningtian/models/SenseVoiceSmall
 IMAGE_BACKEND=flux2-klein
 IMAGE_MODEL=/disk/yaningtian/models/flux2-klein-4b
 IMAGE_DEVICE=cuda:0
@@ -153,7 +154,7 @@ SCENE_LLM_TIMEOUT_SECONDS=3
 客户端消息：
 
 ```json
-{"type":"audio_config","audio_protocol":"ddpcm-v1","stream_epoch":1,"sample_rate":48000,"format":"s16le","channels":1}
+{"type":"audio_config","audio_protocol":"ddpcm-v1","stream_epoch":1,"sample_rate":48000,"format":"s16le","channels":1,"language":"zh","capture_settings":{"echo_cancellation":true,"sample_rate":48000}}
 {"type":"text","value":"把天空改成粉色"}
 {"type":"flush"}
 {"type":"undo"}
@@ -163,7 +164,9 @@ SCENE_LLM_TIMEOUT_SECONDS=3
 
 每次连接或重同步必须先发送 `audio_config`。随后每个二进制帧由 16 字节小端头（`DDV1`、`stream_epoch:uint32`、`sequence:uint32`、`sample_count:uint32`）和单声道 `s16le` 载荷组成。缺少配置、epoch 不符或序号断裂时，服务端发送 `audio_config_required` / `audio_resync_required`，不会静默拼接不连续音频。
 
-主要服务端事件：`ready`、`audio_configured`、`audio_resync_required`、`session_state`、`speech_start`、`speech_end`、`transcript`、`asr_finalizing`、`asr_finalized`、`utterance`、`planning`、`scheduled`、`working`、`cancelled`、`image`、`warning`、`error`。
+`language` 可取 `zh/auto/en/yue/ja/ko`，省略时仍为 `zh`，所以旧客户端兼容。非中文和自动检测使用 SenseVoiceSmall；模型缺失时明确告警并回退 Paraformer。`ready` 和 `/api/status` 会返回后端能力表，避免误报置信度、时间戳或热词能力。
+
+主要服务端事件：`ready`、`audio_configured`、`audio_resync_required`、`audio_quality`、`session_state`、`speech_start`、`speech_end`、`transcript`、`asr_finalizing`、`asr_finalized`、`utterance`、`planning`、`scheduled`、`working`、`cancelled`、`image`、`warning`、`error`。
 
 `image` 包含 `planning_ms`、`queue_ms`、`render_ms` 和 `end_to_end_ms`。
 
@@ -177,6 +180,10 @@ SCENE_LLM_TIMEOUT_SECONDS=3
 | `ASR_2PASS` | `1` | 启用本地离线第二遍识别与标点 |
 | `ASR_MIN_FINAL_CONFIDENCE` | `0.45` | 二遍结果覆盖首遍所需最低置信度（模型返回置信度时） |
 | `ASR_FINALIZATION_TIMEOUT_MS` | `1200` | 二遍确认预算；超时后提升首遍私有候选 |
+| `ASR_SENSEVOICE_ENABLED` | `1` | 本地权重存在时启用多语言二遍识别 |
+| `ASR_SENSEVOICE_WARMUP` | `1` | 启动时消化 SenseVoice 首次 CPU 图执行开销 |
+| `ASR_FINAL_BACKEND` | `auto` | `auto` 保持中文 Paraformer；`sensevoice` 强制二遍使用 SenseVoice |
+| `TURN_STATE_URL` | 空 | 可选 JSON 轮次分类端点；异常时回退本地规则 |
 | `SEMANTIC_QUEUE_MAX` | `8` | 语义队列上限；超限时合并相邻候选 |
 | `RENDER_DEBOUNCE_MS` | `150` | 开始 GPU 任务前合并突发更新 |
 | `SESSION_TTL_SECONDS` | `1800` | 断线会话内存保留时间 |

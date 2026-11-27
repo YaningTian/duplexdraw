@@ -1,6 +1,6 @@
 # 当前版本验证
 
-版本：2.6.0  
+版本：2.7.0
 日期：2026-11-27（UTC）
 
 ## 当前生产链路
@@ -8,7 +8,7 @@
 ```text
 浏览器 PCM
   → app/audio.py（重采样、VAD）
-  → app/engines.py（Paraformer 流式首遍 + 本地离线二遍）
+  → app/engines.py（Paraformer 流式首遍 + Paraformer/SenseVoice 二遍）
   → app/semantics.py（候选、提交、撤销、来源账本）
   → app/incremental.py + app/scene.py（增量 Patch、场景状态、Prompt）
   → app/server.py（latest-wins 调度、会话、WebSocket）
@@ -24,15 +24,17 @@
 
 - Ruff 检查 `app/`、`tests/`、`scripts/`
 - Python AST 语法解析
-- 46 项现行链路单元与 WebSocket 集成测试
+- 54 项现行链路单元与 WebSocket 集成测试
 - 浏览器内嵌 JavaScript `node --check`
 - 全部 Shell 脚本 `bash -n`
 
-结果全部通过。2.6.0 当前共有 49 项测试。
+结果全部通过。2.7.0 当前共有 54 项测试。
 
 使用本地 Paraformer 流式模型自带 5.546 秒、16kHz 样例完成真实 CPU smoke test：模型加载约 22.3 秒（冷启动），首个结果约 977ms，整段流式推理约 1.59 秒，识别为“欢迎大家来体验达摩院推出的语音识别模型”。冷启动与会话推理分开记录，生产服务通过常驻模型避免每轮重复加载。
 
 测试覆盖严格音频配置与序号断裂、静音前置门控、重采样与 VAD、delta/cumulative ASR、离线二遍修订、场景 Patch 校验、候选/提交/撤销事务、填充词、等待补全、渲染抢占、渐进图、撤销和会话恢复。
+
+本地下载 `FunAudioLLM/SenseVoiceSmall`（936,291,369 字节权重），在现有 `duplexdraw` Conda Python 3.11 / FunASR 1.4.28 环境真实加载。冷启动与静音预热纳入服务启动；预热后的英文样例二遍推理约 299ms，正确输出完整英文句子，且情感、事件、语言控制标签未进入正式转写。能力接口正确声明 SenseVoice 不提供本实现可依赖的置信度、时间戳或热词能力。
 
 ## 实际服务验证
 
@@ -54,4 +56,4 @@
 - 删除项目内旧 Python 3.10 `.venv`、字节码、Ruff 缓存和旧下载日志
 - `.env` 保留用户现有规划服务配置，并加入本地二遍 ASR 与有界队列参数
 
-2.4.0 与第一阶段 2.5.0 已上传 GitHub 私有仓库并分别发布标签。2.6.0 增加操作签名、私有规划和二遍确认后提升；集成测试验证首遍“北京街道”、二遍“上海街道”时不会发布北京图片，只产生一个上海正式事务。Voice-Light 无明确许可证源码保持本地且未上传。
+2.4.0、第一阶段 2.5.0 与第二阶段 2.6.0 已上传 GitHub 私有仓库并分别发布标签。2.7.0 增加可插拔 ASR 能力、多语言二遍、输入质量遥测和可选轮次状态服务。Voice-Light 无明确许可证源码保持本地且未上传。

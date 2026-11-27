@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
 import os
 import re
@@ -23,11 +24,11 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .audio import AudioResampler, VoiceActivitySegmenter
+from .audio import AudioQualityTracker, AudioResampler, VoiceActivitySegmenter
 from .engines import (
+    CHUNK_SAMPLES,
     ASRResult,
     ASRSession,
-    CHUNK_SAMPLES,
     ImageRenderer,
     RenderCancelled,
     StreamingASR,
@@ -41,8 +42,8 @@ from .semantics import (
     CommitPolicy,
     SemanticInput,
     SemanticLedger,
-    operation_signature,
 )
+from .turn_state import TurnStateRouter
 
 WEB = Path(__file__).resolve().parent.parent / "web"
 SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
@@ -80,6 +81,32 @@ def _feed_and_flush(asr: ASRSession, pcm: bytes) -> list[ASRResult]:
 async def _png_base64(image, executor=None) -> str:
     data = await _run_in_executor(executor, image_to_png_bytes, image)
     return base64.b64encode(data).decode("ascii")
+
+
+def _recognize_final_compatible(asr, pcm: bytes, language: str, context: tuple[str, ...]):
+    """Keep test doubles and third-party backends using the v2.6 signature valid."""
+    parameters = inspect.signature(asr.recognize_final).parameters
+    if len(parameters) >= 3:
+        return asr.recognize_final(pcm, language, context)
+    return asr.recognize_final(pcm)
+
+
+def _scene_context(scene: SceneState) -> tuple[str, ...]:
+    """Bounded context for a future backend that explicitly supports hotwords."""
+    values: list[str] = []
+
+    def collect(value) -> None:
+        if isinstance(value, str) and 1 < len(value) <= 24:
+            values.append(value)
+        elif isinstance(value, dict):
+            for nested in value.values():
+                collect(nested)
+        elif isinstance(value, (list, tuple)):
+            for nested in value:
+                collect(nested)
+
+    collect(scene.to_dict())
+    return tuple(dict.fromkeys(values))[:20]
 
 
 @dataclass
@@ -268,7 +295,7 @@ async def lifespan(app: FastAPI):
             executor.shutdown(wait=True, cancel_futures=True)
 
 
-app = FastAPI(title="DuplexDraw", version="2.6.0", lifespan=lifespan)
+app = FastAPI(title="DuplexDraw", version="2.7.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=WEB), name="static")
 
 
@@ -298,6 +325,9 @@ async def status():
         "active_sessions": len(app.state.sessions),
         "uptime_seconds": round(time.time() - app.state.started_at),
         "metrics": dict(app.state.metrics),
+        "asr_capabilities": app.state.asr.public_capabilities()
+        if hasattr(app.state.asr, "public_capabilities")
+        else {},
     }
 
 
@@ -336,7 +366,7 @@ async def ws_endpoint(ws: WebSocket):
     send_lock = asyncio.Lock()
     audio_queue: asyncio.Queue[tuple[int, str, bytes, int]] = asyncio.Queue(maxsize=40)
     offline_queue: asyncio.Queue[
-        tuple[int, int, ASRSession, ASRResult, bytes, PrivatePlan | None]
+        tuple[int, int, ASRSession, ASRResult, bytes, PrivatePlan | None, str]
     ] = (
         asyncio.Queue(maxsize=8)
     )
@@ -360,6 +390,13 @@ async def ws_endpoint(ws: WebSocket):
     expected_audio_sequence = 0
     input_generation = 0
     configured_rate = 16_000
+    configured_language = "zh"
+    capture_settings: dict[str, Any] = {}
+    quality = AudioQualityTracker()
+    turn_state = TurnStateRouter(
+        os.getenv("TURN_STATE_URL", ""),
+        int(os.getenv("TURN_STATE_TIMEOUT_MS", "250")),
+    )
     speaking = False
     seen_asr_events: set[tuple[str, int]] = set()
     protocol_v2 = ws.query_params.get("protocol") == "2"
@@ -503,6 +540,21 @@ async def ws_endpoint(ws: WebSocket):
             cleaned = clean_speech(utterance)
             combined = session.waiting_text + cleaned
             should_plan, stability = CommitPolicy.should_plan(combined, reason)
+            if reason in {"silence", "final", "flush", "punctuation"}:
+                turn = await turn_state.classify(combined)
+                if turn.state in {"incomplete", "backchannel", "empty"}:
+                    should_plan = False
+                    stability = (
+                        "incomplete_clause"
+                        if turn.state == "incomplete"
+                        else "non_semantic_turn"
+                    )
+                trace(
+                    "turn_state",
+                    state=turn.state,
+                    source=turn.source,
+                    confidence=turn.confidence,
+                )
             transaction = session.semantic_ledger.new_candidate(
                 session.scene,
                 combined,
@@ -743,7 +795,7 @@ async def ws_endpoint(ws: WebSocket):
                 await commit_pending("punctuation")
 
     async def audio_loop() -> None:
-        nonlocal asr, speaking, resampler, vad, audio_started
+        nonlocal asr, speaking, resampler, vad, audio_started, quality
         frame_bytes = 16_000 * 20 // 1000 * 2
         pre_roll_frames = max(1, int(os.getenv("AUDIO_PREROLL_MS", "300")) // 20)
         maximum_bytes = int(os.getenv("ASR_MAX_UTTERANCE_SECONDS", "120")) * 32_000
@@ -854,10 +906,12 @@ async def ws_endpoint(ws: WebSocket):
                         final_result,
                         pcm,
                         private_plan,
+                        configured_language,
                     )
                 )
             else:
                 await commit_pending(reason)
+            await send({"type": "audio_quality", **quality.snapshot()})
             utterance = bytearray()
             asr_active = False
 
@@ -884,6 +938,7 @@ async def ws_endpoint(ws: WebSocket):
             audio_started = False
             asr_active = False
             active_generation = generation
+            quality.reset()
 
         async def process_pcm(pcm16: bytes, generation: int) -> None:
             nonlocal asr, asr_active, speaking, utterance
@@ -900,6 +955,8 @@ async def ws_endpoint(ws: WebSocket):
                     asr_active = True
                     initial = b"".join(pre_roll)
                     pre_roll.clear()
+                    quality.reset()
+                    quality.add(initial)
                     utterance.extend(initial)
                     await feed_asr(initial, generation)
                     interrupted = cancel_render()
@@ -907,6 +964,7 @@ async def ws_endpoint(ws: WebSocket):
                         {"type": "speech_start", "interrupted_render": interrupted}
                     )
                 elif was_active:
+                    quality.add(frame)
                     utterance.extend(frame)
                     await feed_asr(frame, generation)
                 if any(signal.kind == "speech_end" for signal in signals):
@@ -920,6 +978,8 @@ async def ws_endpoint(ws: WebSocket):
                     asr = app.state.asr.create_session()
                     asr_active = True
                     speaking = True
+                    quality.reset()
+                    quality.add(overlap)
                     utterance.extend(overlap)
                     await feed_asr(overlap, generation)
 
@@ -979,13 +1039,19 @@ async def ws_endpoint(ws: WebSocket):
                 if asyncio.current_task().cancelling():
                     raise
                 return None, 0
-            except Exception:
+            except Exception:  # noqa: BLE001 - speculative planner is optional
                 return None, 0
 
         while True:
-            generation, owner_epoch, owner_asr, streaming_final, pcm, private_plan = (
-                await offline_queue.get()
-            )
+            (
+                generation,
+                owner_epoch,
+                owner_asr,
+                streaming_final,
+                pcm,
+                private_plan,
+                language,
+            ) = await offline_queue.get()
             if not owns_session():
                 return
             if generation != input_generation or owner_epoch != session.epoch:
@@ -1000,8 +1066,11 @@ async def ws_endpoint(ws: WebSocket):
                 hypothesis = await asyncio.wait_for(
                     _run_in_executor(
                         app.state.offline_asr_executor,
-                        app.state.asr.recognize_final,
+                        _recognize_final_compatible,
+                        app.state.asr,
                         pcm,
+                        language,
+                        _scene_context(session.scene),
                     ),
                     timeout=timeout,
                 )
@@ -1065,6 +1134,8 @@ async def ws_endpoint(ws: WebSocket):
                         != clean_speech(streaming_final.hypothesis),
                         "accepted": True,
                         "confidence": hypothesis.confidence,
+                        "language": getattr(hypothesis, "language", "") or language,
+                        "backend": getattr(hypothesis, "backend", "paraformer"),
                         "latency_ms": round((time.monotonic() - started) * 1000),
                     }
                 )
@@ -1614,6 +1685,9 @@ async def ws_endpoint(ws: WebSocket):
             "audio_protocol": "ddpcm-v1",
             "max_client_buffer_bytes": 524_288,
             "two_pass_ready": getattr(app.state.asr, "two_pass_ready", False),
+            "asr_capabilities": app.state.asr.public_capabilities()
+            if hasattr(app.state.asr, "public_capabilities")
+            else {},
         }
     )
     state_payload = {
@@ -1702,6 +1776,7 @@ async def ws_endpoint(ws: WebSocket):
                     continue
                 kind = message.get("type")
                 if kind == "audio_config":
+                    requested_language = str(message.get("language", "zh")).lower()
                     fmt = str(message.get("format", "s16le")).lower()
                     try:
                         channels = int(message.get("channels", 1))
@@ -1730,6 +1805,16 @@ async def ws_endpoint(ws: WebSocket):
                             }
                         )
                     else:
+                        if requested_language not in {
+                            "zh", "auto", "en", "yue", "ja", "ko"
+                        }:
+                            await send(
+                                {
+                                    "type": "error",
+                                    "message": "unsupported ASR language",
+                                }
+                            )
+                            continue
                         try:
                             AudioResampler(source_rate)
                         except (TypeError, ValueError) as exc:
@@ -1738,6 +1823,24 @@ async def ws_endpoint(ws: WebSocket):
                             input_generation += 1
                             configured_epoch = stream_epoch
                             configured_rate = source_rate
+                            configured_language = requested_language
+                            raw_capture = message.get("capture_settings", {})
+                            capture_settings = (
+                                {
+                                    key: raw_capture[key]
+                                    for key in (
+                                        "echo_cancellation",
+                                        "noise_suppression",
+                                        "auto_gain_control",
+                                        "channel_count",
+                                        "sample_rate",
+                                    )
+                                    if key in raw_capture
+                                    and isinstance(raw_capture[key], (bool, int, float))
+                                }
+                                if isinstance(raw_capture, dict)
+                                else {}
+                            )
                             expected_audio_sequence = 0
                             audio_configured = True
                             audio_started = False
@@ -1754,8 +1857,22 @@ async def ws_endpoint(ws: WebSocket):
                                     "type": "audio_configured",
                                     "stream_epoch": configured_epoch,
                                     "sample_rate": configured_rate,
+                                    "language": configured_language,
+                                    "capture_settings": capture_settings,
                                 }
                             )
+                            capabilities = (
+                                app.state.asr.capabilities
+                                if hasattr(app.state.asr, "capabilities")
+                                else {}
+                            )
+                            if configured_language != "zh" and "sensevoice" not in capabilities:
+                                await send(
+                                    {
+                                        "type": "warning",
+                                        "message": "SenseVoice unavailable; final ASR falls back to Chinese Paraformer",
+                                    }
+                                )
                 elif kind == "text":
                     value = str(message.get("value", ""))[:2000].strip()
                     if value:
