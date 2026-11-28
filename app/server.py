@@ -6,6 +6,7 @@ import asyncio
 import base64
 import inspect
 import json
+import math
 import os
 import re
 import secrets
@@ -49,6 +50,12 @@ WEB = Path(__file__).resolve().parent.parent / "web"
 SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
 AUDIO_MAGIC = b"DDV1"
 AUDIO_HEADER = struct.Struct("<4sIII")
+CAPTURE_BOOLEAN_SETTINGS = {
+    "echo_cancellation",
+    "noise_suppression",
+    "auto_gain_control",
+}
+CAPTURE_NUMERIC_SETTINGS = {"channel_count", "sample_rate"}
 
 
 def pack_audio_frame(epoch: int, sequence: int, pcm: bytes) -> bytes:
@@ -81,6 +88,40 @@ def _feed_and_flush(asr: ASRSession, pcm: bytes) -> list[ASRResult]:
 async def _png_base64(image, executor=None) -> str:
     data = await _run_in_executor(executor, image_to_png_bytes, image)
     return base64.b64encode(data).decode("ascii")
+
+
+def sanitize_capture_settings(raw: object) -> dict[str, bool | int | float]:
+    """Keep diagnostic client settings JSON-safe and plausibly bounded."""
+    if not isinstance(raw, dict):
+        return {}
+    sanitized: dict[str, bool | int | float] = {}
+    for key in CAPTURE_BOOLEAN_SETTINGS:
+        if isinstance(raw.get(key), bool):
+            sanitized[key] = raw[key]
+    for key in CAPTURE_NUMERIC_SETTINGS:
+        value = raw.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if not math.isfinite(value):
+            continue
+        if (key == "channel_count" and 1 <= value <= 8) or (
+            key == "sample_rate" and 8_000 <= value <= 192_000
+        ):
+            sanitized[key] = int(value)
+    return sanitized
+
+
+class OfflineASRAdmission:
+    """Prevent a timed-out native ASR call from building an executor backlog."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def try_acquire(self) -> bool:
+        return self._lock.acquire(blocking=False)
+
+    def release(self) -> None:
+        self._lock.release()
 
 
 def _recognize_final_compatible(asr, pcm: bytes, language: str, context: tuple[str, ...]):
@@ -235,6 +276,7 @@ def _new_metrics() -> dict[str, int]:
         "asr_stream_inference_ms": 0,
         "asr_offline_dispatches": 0,
         "asr_offline_inference_ms": 0,
+        "asr_offline_busy_fallbacks": 0,
         "image_dispatches": 0,
         "semantic_speculations": 0,
         "semantic_speculation_hits": 0,
@@ -257,6 +299,7 @@ async def lifespan(app: FastAPI):
     app.state.offline_asr_executor = ThreadPoolExecutor(
         max_workers=1, thread_name_prefix="duplexdraw-offline-asr"
     )
+    app.state.offline_asr_admission = OfflineASRAdmission()
     app.state.image_executor = ThreadPoolExecutor(
         max_workers=1, thread_name_prefix="duplexdraw-image"
     )
@@ -1015,6 +1058,13 @@ async def ws_endpoint(ws: WebSocket):
                 await process_pcm(pcm16, generation)
 
     async def offline_loop() -> None:
+        async def fallback_to_streaming(
+            private_plan: PrivatePlan | None, warning: str
+        ) -> None:
+            decision, planning_ms = await reusable_plan(private_plan)
+            await commit_pending("final", decision, planning_ms)
+            await send({"type": "warning", "message": warning})
+
         async def reusable_plan(
             private_plan: PrivatePlan | None,
             required_signature=None,
@@ -1059,20 +1109,41 @@ async def ws_endpoint(ws: WebSocket):
                     private_plan.task.cancel()
                 continue
             started = time.monotonic()
+            admission = app.state.offline_asr_admission
+            if not admission.try_acquire():
+                app.state.metrics["asr_offline_busy_fallbacks"] += 1
+                await fallback_to_streaming(
+                    private_plan,
+                    "offline ASR still completing a prior turn; using streaming transcript",
+                )
+                continue
+            final_future = None
             try:
                 timeout = float(
                     os.getenv("ASR_FINALIZATION_TIMEOUT_MS", "1200")
                 ) / 1000
+                loop = asyncio.get_running_loop()
+                final_future = loop.run_in_executor(
+                    app.state.offline_asr_executor,
+                    _recognize_final_compatible,
+                    owner_asr.asr,
+                    pcm,
+                    language,
+                    _scene_context(session.scene),
+                )
+                # A timeout must not cancel a native model call (threads cannot
+                # be force-cancelled). Keep admission closed until it really
+                # exits, and use streaming fallback rather than queueing turns.
+                def release_admission(completed, admission=admission) -> None:
+                    try:
+                        completed.exception()
+                    except asyncio.CancelledError:
+                        pass
+                    admission.release()
+
+                final_future.add_done_callback(release_admission)
                 hypothesis = await asyncio.wait_for(
-                    _run_in_executor(
-                        app.state.offline_asr_executor,
-                        _recognize_final_compatible,
-                        app.state.asr,
-                        pcm,
-                        language,
-                        _scene_context(session.scene),
-                    ),
-                    timeout=timeout,
+                    asyncio.shield(final_future), timeout=timeout
                 )
                 app.state.metrics["asr_offline_dispatches"] += 1
                 app.state.metrics["asr_offline_inference_ms"] += round(
@@ -1142,15 +1213,13 @@ async def ws_endpoint(ws: WebSocket):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - optional final ASR fallback
+                trace("offline_asr_error", error=repr(exc))
+                if final_future is None:
+                    admission.release()
                 if isinstance(exc, TimeoutError):
                     app.state.metrics["asr_finalization_timeouts"] += 1
-                decision, planning_ms = await reusable_plan(private_plan)
-                await commit_pending("final", decision, planning_ms)
-                await send(
-                    {
-                        "type": "warning",
-                        "message": f"offline ASR fallback: {type(exc).__name__}",
-                    }
+                await fallback_to_streaming(
+                    private_plan, f"offline ASR fallback: {type(exc).__name__}"
                 )
 
     async def commit_loop() -> None:
@@ -1824,22 +1893,8 @@ async def ws_endpoint(ws: WebSocket):
                             configured_epoch = stream_epoch
                             configured_rate = source_rate
                             configured_language = requested_language
-                            raw_capture = message.get("capture_settings", {})
-                            capture_settings = (
-                                {
-                                    key: raw_capture[key]
-                                    for key in (
-                                        "echo_cancellation",
-                                        "noise_suppression",
-                                        "auto_gain_control",
-                                        "channel_count",
-                                        "sample_rate",
-                                    )
-                                    if key in raw_capture
-                                    and isinstance(raw_capture[key], (bool, int, float))
-                                }
-                                if isinstance(raw_capture, dict)
-                                else {}
+                            capture_settings = sanitize_capture_settings(
+                                message.get("capture_settings", {})
                             )
                             expected_audio_sequence = 0
                             audio_configured = True
@@ -1866,7 +1921,14 @@ async def ws_endpoint(ws: WebSocket):
                                 if hasattr(app.state.asr, "capabilities")
                                 else {}
                             )
-                            if configured_language != "zh" and "sensevoice" not in capabilities:
+                            forced_sensevoice = (
+                                getattr(app.state.asr, "final_backend", "auto")
+                                == "sensevoice"
+                            )
+                            if (
+                                (configured_language != "zh" or forced_sensevoice)
+                                and "sensevoice" not in capabilities
+                            ):
                                 await send(
                                     {
                                         "type": "warning",

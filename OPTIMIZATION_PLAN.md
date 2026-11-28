@@ -56,3 +56,12 @@ Evidence: the local 5.546s Paraformer sample produced its first CPU result in
 - Final work has priority over speculative work.
 - Optional models and services fail back to Paraformer and deterministic rules.
 - Existing protocol-v2 clients and environment files remain compatible.
+
+## 2.7.1 reliability follow-up
+
+- [x] Timed-out native ASR jobs are admitted singly; later turns deterministically
+  fall back rather than queue behind a non-cancellable thread.
+- [x] Capture diagnostics remain finite, JSON-compatible browser values.
+- [x] Browser microphone setup failures release acquired devices and contexts.
+- [x] SenseVoice-only configuration validates explicitly and bypasses unavailable
+  Paraformer final-pass assets.

@@ -17,7 +17,12 @@ from app.audio import SpeechSignal
 from app.engines import ASRSession, FinalASRHypothesis
 from app.incremental import IncrementalPlanner
 from app.scene import local_decision
-from app.server import app, pack_audio_frame
+from app.server import (
+    OfflineASRAdmission,
+    app,
+    pack_audio_frame,
+    sanitize_capture_settings,
+)
 
 
 class AlwaysSpeechSegmenter:
@@ -69,6 +74,30 @@ def configure_multilingual_audio(ws, language):
 
 
 class WebSocketMockTest(unittest.TestCase):
+    def test_capture_settings_reject_nonfinite_or_out_of_range_values(self):
+        self.assertEqual(
+            sanitize_capture_settings(
+                {
+                    "echo_cancellation": True,
+                    "sample_rate": float("nan"),
+                    "channel_count": 99,
+                }
+            ),
+            {"echo_cancellation": True},
+        )
+        self.assertEqual(
+            sanitize_capture_settings({"sample_rate": 48_000, "channel_count": 2}),
+            {"sample_rate": 48_000, "channel_count": 2},
+        )
+
+    def test_offline_admission_never_queues_a_second_timed_out_job(self):
+        admission = OfflineASRAdmission()
+        self.assertTrue(admission.try_acquire())
+        self.assertFalse(admission.try_acquire())
+        admission.release()
+        self.assertTrue(admission.try_acquire())
+        admission.release()
+
     def test_language_and_capture_settings_are_optional_and_validated(self):
         with TestClient(app) as client, client.websocket_connect("/ws") as ws:
             ready = ws.receive_json()
@@ -85,6 +114,16 @@ class WebSocketMockTest(unittest.TestCase):
                 configure_multilingual_audio(ws, "xx")["message"],
                 "unsupported ASR language",
             )
+
+        with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+            ws.receive_json()
+            ws.receive_json()
+            ws.send_text(
+                '{"type":"audio_config","audio_protocol":"ddpcm-v1",'
+                '"stream_epoch":1,"sample_rate":16000,"format":"s16le",'
+                '"channels":1,"capture_settings":{"sample_rate":NaN}}'
+            )
+            self.assertEqual(ws.receive_json()["capture_settings"], {})
     def test_audio_requires_config_and_detects_sequence_gap(self):
         with TestClient(app) as client, client.websocket_connect("/ws") as ws:
             ready = ws.receive_json()
@@ -207,6 +246,54 @@ class WebSocketMockTest(unittest.TestCase):
                             break
                     else:
                         self.fail("streaming fallback was not promoted")
+        finally:
+            if old_timeout is None:
+                os.environ.pop("ASR_FINALIZATION_TIMEOUT_MS", None)
+            else:
+                os.environ["ASR_FINALIZATION_TIMEOUT_MS"] = old_timeout
+
+    def test_timed_out_offline_asr_does_not_queue_later_turns(self):
+        class Recognizer:
+            two_pass_ready = True
+
+            def __init__(self):
+                self.final_calls = 0
+
+            def create_session(self):
+                return ASRSession(self)
+
+            def recognize(self, pcm, cache, is_final):
+                return "北京街道" if not is_final else ""
+
+            def recognize_final(self, pcm):
+                del pcm
+                self.final_calls += 1
+                time.sleep(0.15)
+                return FinalASRHypothesis("上海街道。", 0.95)
+
+        old_timeout = os.environ.get("ASR_FINALIZATION_TIMEOUT_MS")
+        os.environ["ASR_FINALIZATION_TIMEOUT_MS"] = "10"
+        recognizer = Recognizer()
+        try:
+            with (
+                patch("app.server.VoiceActivitySegmenter", AlwaysSpeechSegmenter),
+                TestClient(app) as client,
+            ):
+                app.state.asr = recognizer
+                with client.websocket_connect("/ws?session_id=offline-busy-test") as ws:
+                    ws.receive_json()
+                    ws.receive_json()
+                    configure_audio(ws)
+                    ws.send_bytes(pack_audio_frame(1, 0, bytes(19_200)))
+                    ws.send_json({"type": "flush"})
+                    time.sleep(0.03)
+                    ws.send_bytes(pack_audio_frame(1, 1, bytes(19_200)))
+                    ws.send_json({"type": "flush"})
+                    time.sleep(0.05)
+                    self.assertEqual(recognizer.final_calls, 1)
+                    self.assertGreaterEqual(
+                        app.state.metrics["asr_offline_busy_fallbacks"], 1
+                    )
         finally:
             if old_timeout is None:
                 os.environ.pop("ASR_FINALIZATION_TIMEOUT_MS", None)

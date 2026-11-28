@@ -139,11 +139,20 @@ class TranscriptNormalizer:
 class StreamingASR:
     def __init__(self) -> None:
         self.mock = os.getenv("MOCK_MODE", "0") == "1"
+        self.final_backend = os.getenv("ASR_FINAL_BACKEND", "auto").lower()
+        if self.final_backend not in {"auto", "paraformer", "sensevoice"}:
+            raise ValueError(
+                "ASR_FINAL_BACKEND must be auto, paraformer, or sensevoice"
+            )
         self.lock = threading.Lock()
         self.final_lock = threading.Lock()
         self.final_model = None
         self.sensevoice_model = None
         if not self.mock:
+            two_pass = os.getenv("ASR_2PASS", "1") == "1"
+            force_sensevoice = self.final_backend == "sensevoice"
+            if force_sensevoice and not two_pass:
+                raise ValueError("ASR_FINAL_BACKEND=sensevoice requires ASR_2PASS=1")
             from funasr import AutoModel
 
             model_id = os.getenv("ASR_MODEL", "funasr/paraformer-zh-streaming")
@@ -154,7 +163,7 @@ class StreamingASR:
                 disable_update=True,
                 disable_pbar=True,
             )
-            if os.getenv("ASR_2PASS", "1") == "1":
+            if two_pass:
                 final_model = os.getenv(
                     "ASR_FINAL_MODEL", "/disk/yaningtian/models/paraformer-zh"
                 )
@@ -176,7 +185,10 @@ class StreamingASR:
                     )
                     if not os.path.isfile(required_path):
                         missing.append(required_path)
-                if missing and required:
+                # A deliberately selected SenseVoice backend is a complete
+                # final-pass backend, so it must not be blocked by optional
+                # Paraformer assets.
+                if missing and required and not force_sensevoice:
                     raise FileNotFoundError(
                         "2-pass ASR models missing: " + ", ".join(missing)
                     )
@@ -195,9 +207,17 @@ class StreamingASR:
                 "ASR_SENSEVOICE_MODEL", "/disk/yaningtian/models/SenseVoiceSmall"
             )
             sensevoice_enabled = (
-                os.getenv("ASR_2PASS", "1") == "1"
+                two_pass
                 and os.getenv("ASR_SENSEVOICE_ENABLED", "1") == "1"
             )
+            if force_sensevoice and not sensevoice_enabled:
+                raise ValueError(
+                    "ASR_FINAL_BACKEND=sensevoice requires ASR_SENSEVOICE_ENABLED=1"
+                )
+            if force_sensevoice and not self._model_exists(sensevoice_path):
+                raise FileNotFoundError(
+                    "SenseVoice model missing: " + os.path.join(sensevoice_path, "model.pt")
+                )
             if sensevoice_enabled and self._model_exists(sensevoice_path):
                 try:
                     self.sensevoice_model = AutoModel(
@@ -212,7 +232,7 @@ class StreamingASR:
                         # steady state and would otherwise consume the first turn.
                         self._recognize_sensevoice(bytes(SAMPLE_RATE * 2), "zh")
                 except Exception:  # optional backend must not block Chinese ASR
-                    if os.getenv("ASR_SENSEVOICE_REQUIRED", "0") == "1":
+                    if force_sensevoice or os.getenv("ASR_SENSEVOICE_REQUIRED", "0") == "1":
                         raise
                     self.sensevoice_model = None
 
@@ -316,9 +336,13 @@ class StreamingASR:
     ) -> FinalASRHypothesis:
         del context  # Neither bundled decoder has a verified hotword interface.
         language = language if language in {"zh", "auto", "en", "yue", "ja", "ko"} else "zh"
-        force_sensevoice = os.getenv("ASR_FINAL_BACKEND", "auto") == "sensevoice"
+        force_sensevoice = self.final_backend == "sensevoice"
         if self.sensevoice_model is not None and (
-            force_sensevoice or language != "zh" or self.final_model is None
+            force_sensevoice
+            or (
+                self.final_backend == "auto"
+                and (language != "zh" or self.final_model is None)
+            )
         ):
             return self._recognize_sensevoice(pcm, language)
         if self.final_model is None or not pcm:

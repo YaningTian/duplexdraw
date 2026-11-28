@@ -74,13 +74,14 @@ function handle(m){
 }
 function sendAudio(samples){if(!recording||!ws||ws.readyState!==WebSocket.OPEN)return;if(ws.bufferedAmount>maxBufferedBytes){audioNeedsResync=true;return}if(audioNeedsResync){configureAudio();audioNeedsResync=false}const frame=new ArrayBuffer(16+samples.length*2),view=new DataView(frame);view.setUint8(0,68);view.setUint8(1,68);view.setUint8(2,86);view.setUint8(3,49);view.setUint32(4,streamEpoch,true);view.setUint32(8,audioSequence++,true);view.setUint32(12,samples.length,true);for(let i=0;i<samples.length;i++)view.setInt16(16+i*2,Math.max(-32768,Math.min(32767,Math.round(samples[i]*32767))),true);ws.send(frame)}
 function flushWorklet(){if(!worklet)return Promise.resolve();const requestId=++flushCounter;return new Promise(resolve=>{const timer=setTimeout(()=>{flushWaiters.delete(requestId);resolve()},500);flushWaiters.set(requestId,()=>{clearTimeout(timer);resolve()});worklet.port.postMessage({type:'flush',requestId})})}
+async function releaseAudio(){recording=false;if(stream)stream.getTracks().forEach(t=>t.stop());if(ctx)await ctx.close();ctx=null;stream=null;worklet=null;muteGain=null}
 async function start(){if(recording||!ws||ws.readyState!==WebSocket.OPEN)return;try{
  stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
  ctx=new AudioContext();await ctx.resume();await ctx.audioWorklet.addModule('/static/capture-worklet.js');
  worklet=new AudioWorkletNode(ctx,'mic-capture');const src=ctx.createMediaStreamSource(stream);worklet.port.onmessage=e=>{const m=e.data||{};if(m.type==='audio')sendAudio(m.data);if(m.type==='flushed'){const done=flushWaiters.get(m.requestId);flushWaiters.delete(m.requestId);if(done)done()}};
  muteGain=ctx.createGain();muteGain.gain.value=0;src.connect(worklet);worklet.connect(muteGain);muteGain.connect(ctx.destination);recording=true;configureAudio();$('start').disabled=true;$('stop').disabled=false;setStatus('持续聆听中',true);
- }catch(e){setStatus('麦克风启用失败');alert('无法启用麦克风：'+e.message)}}
-async function stop(){if(!recording)return;$('stop').disabled=true;await flushWorklet();sendJson({type:'flush'});recording=false;if(stream)stream.getTracks().forEach(t=>t.stop());if(ctx)await ctx.close();ctx=null;stream=null;worklet=null;$('start').disabled=false;setStatus('已停止，正在处理尾部语音',true)}
+ }catch(e){await releaseAudio();$('start').disabled=false;$('stop').disabled=true;setStatus('麦克风启用失败');alert('无法启用麦克风：'+e.message)}}
+async function stop(){if(!recording)return;$('stop').disabled=true;await flushWorklet();sendJson({type:'flush'});await releaseAudio();$('start').disabled=false;setStatus('已停止，正在处理尾部语音',true)}
 $('start').onclick=start;$('stop').onclick=stop;$('undo').onclick=()=>sendJson({type:'undo'});$('reset').onclick=()=>sendJson({type:'reset'});
 $('language').onchange=()=>{localStorage.setItem('duplexdraw.language',$('language').value);if(recording)configureAudio()};$('language').value=localStorage.getItem('duplexdraw.language')||'zh';
 $('inspect').onclick=()=>sendJson({type:'diagnostics'});

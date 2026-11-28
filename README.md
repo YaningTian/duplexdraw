@@ -1,6 +1,6 @@
 # DuplexDraw v2 — 全双工语音生图
 
-当前本地版本：2.7.0。当前实现使用 VAD 前置门控、Paraformer 流式首遍、Paraformer/SenseVoice 多语言二遍纠错、候选/提交/撤销语义事务，以及 FLUX.2 渐进渲染，见 [CHANGELOG.md](CHANGELOG.md)。
+当前本地版本：2.7.1。当前实现使用 VAD 前置门控、Paraformer 流式首遍、Paraformer/SenseVoice 多语言二遍纠错、候选/提交/撤销语义事务，以及 FLUX.2 渐进渲染，见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 增量语义链路
 
@@ -182,7 +182,7 @@ SCENE_LLM_TIMEOUT_SECONDS=3
 | `ASR_FINALIZATION_TIMEOUT_MS` | `1200` | 二遍确认预算；超时后提升首遍私有候选 |
 | `ASR_SENSEVOICE_ENABLED` | `1` | 本地权重存在时启用多语言二遍识别 |
 | `ASR_SENSEVOICE_WARMUP` | `1` | 启动时消化 SenseVoice 首次 CPU 图执行开销 |
-| `ASR_FINAL_BACKEND` | `auto` | `auto` 保持中文 Paraformer；`sensevoice` 强制二遍使用 SenseVoice |
+| `ASR_FINAL_BACKEND` | `auto` | `auto` 保持中文 Paraformer；`paraformer` 强制中文二遍；`sensevoice` 严格要求并仅使用 SenseVoice |
 | `TURN_STATE_URL` | 空 | 可选 JSON 轮次分类端点；异常时回退本地规则 |
 | `SEMANTIC_QUEUE_MAX` | `8` | 语义队列上限；超限时合并相邻候选 |
 | `RENDER_DEBOUNCE_MS` | `150` | 开始 GPU 任务前合并突发更新 |

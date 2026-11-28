@@ -24,6 +24,7 @@ class EngineV2Tests(unittest.TestCase):
         asr = StreamingASR.__new__(StreamingASR)
         asr.final_model = object()
         asr.sensevoice_model = object()
+        asr.final_backend = "auto"
         capabilities = asr.public_capabilities()
         self.assertEqual(capabilities["paraformer"]["languages"], ["zh"])
         self.assertFalse(capabilities["sensevoice"]["hotwords"])
