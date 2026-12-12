@@ -1,6 +1,6 @@
 # DuplexDraw v2 — 全双工语音生图
 
-当前本地版本：2.7.1。当前实现使用 VAD 前置门控、Paraformer 流式首遍、Paraformer/SenseVoice 多语言二遍纠错、候选/提交/撤销语义事务，以及 FLUX.2 渐进渲染，见 [CHANGELOG.md](CHANGELOG.md)。
+当前本地版本：2.7.1。当前实现使用 VAD 前置门控、Paraformer 流式首遍、Paraformer/SenseVoice 多语言二遍纠错、候选/提交/撤销语义事务，以及 FLUX.2 单图渲染；渲染分辨率可在页面选择。实现细节见 [CURRENT_IMPLEMENTATION.md](CURRENT_IMPLEMENTATION.md) 和 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 增量语义链路
 
@@ -22,11 +22,11 @@ final、静音、显式 flush 和标点只构成声学边界；语法上未完�
 
 WebSocket `semantic` 事件状态包括 `candidate`、`accepted`、`revoked` 和 `wait`；`transcript` 还包含 `pass_type`、置信度、时间戳和稳定前缀长度。客户端可发送 `{"type":"diagnostics"}` 获取处理记录与 `semantic_transactions`。云端仍只输出受校验的 `status/operations/pending` Patch。
 
-停止/重置命令立即执行，普通讲话在确认有效场景变化后抢占；预览图不进入撤销历史，正式快照包含图片和场景。重连保留已接受语义并恢复尚未完成的画面。
+停止/重置命令立即执行，普通讲话在确认有效场景变化后抢占；正式快照包含图片和场景。重连保留已接受语义并恢复尚未完成的画面。
 
 实测首帧收益、最终图代价和复现命令见 [PERFORMANCE.md](PERFORMANCE.md)。
 
-速度优化默认启用：新网页先接收 512 预览，再接收 768 最终图。预览不进入撤销历史；两阶段均保持 4 步，最终编辑使用同一张正式参考图。总 GPU 工作量会增加，可设置 `PROGRESSIVE_RENDER=0` 关闭预览。
+每条有效指令只生成一张最终 PNG。网页在开始录音前提供 `512×512`、`768×768`、`1024×1024` 快捷按钮；选项绑定到会话和渲染计划，因此后续语音指令使用同一规格，不会再额外生成预览图。
 
 `IMAGE_COMPILE=auto` 会在启动期间尝试编译 Transformer，预热并比较普通/编译路径耗时，无收益时回退。首次编译可能较慢；`IMAGE_COMPILE=off` 可禁用，`IMAGE_WARMUP=0` 可同时禁用普通预热。状态接口包含 `compile_status`。建议固定模型、尺寸和提示词长度以减少重新编译。
 
@@ -37,7 +37,7 @@ WebSocket `semantic` 事件状态包括 `candidate`、`accepted`、`revoked` 和
 ```bash
 conda activate duplexdraw
 MOCK_MODE=0 IMAGE_DEVICE=cuda:1 FLUX_CPU_OFFLOAD=0 PORT=8768 \
-  PROGRESSIVE_RENDER=1 IMAGE_COMPILE=auto \
+  IMAGE_COMPILE=auto \
   PYTHON_BIN="$(command -v python)" bash scripts/run_local.sh
 ```
 
@@ -51,7 +51,7 @@ DuplexDraw 在持续收音的同时进行中文流式识别、场景理解和图
 - WebRTC VAD 在 ASR 前门控静音，保留 300ms 前滚音频，约 450ms 静音结束话语；停止录音会排空 Worklet、重采样器和 ASR 尾部。
 - FunASR 流式首遍提供低延迟文本，离线 Paraformer + FSMN-VAD + CT-Punc 二遍确认；修订会取消旧规划/渲染并触发事务 Revoke。
 - OpenAI 兼容 LLM 输出结构化场景计划；无密钥、超时或输出异常时自动使用本地控制器。
-- FLUX.2-klein-4B 同时承担初次生成和参考图编辑，支持逐扩散步骤取消。
+- FLUX.2-klein-4B 同时承担初次生成和参考图编辑；每项指令仅生成用户预设分辨率的一张最终图，并支持逐扩散步骤取消。
 - latest-wins 调度、OOM 自动降为 512×512 重试、撤销、重置和 30 分钟内存会话恢复。
 - `/healthz`、`/api/status` 和 WebSocket 图片事件提供运行状态及端到端耗时。
 
@@ -69,7 +69,7 @@ DuplexDraw 在持续收音的同时进行中文流式识别、场景理解和图
 ## 1. Mock 模式验证
 
 ```bash
-cd /home/yaningtian/duplexdraw/duplexdraw-starter
+cd /path/to/duplexdraw-starter
 python3 -m venv .venv
 .venv/bin/python -m pip install fastapi 'uvicorn[standard]' httpx pillow numpy soxr webrtcvad-wheels
 cp .env.example .env
@@ -90,22 +90,22 @@ PYTHON_BIN=.venv/bin/python bash scripts/run_local.sh
 
 服务器已有默认模型目录：
 
-- `/disk/yaningtian/models/paraformer-zh-streaming`
-- `/disk/yaningtian/models/paraformer-zh`
-- `/disk/yaningtian/models/fsmn-vad`
-- `/disk/yaningtian/models/ct-punc`
-- `/disk/yaningtian/models/flux2-klein-4b`
+- `$MODELS_DIR/paraformer-zh-streaming`
+- `$MODELS_DIR/paraformer-zh`
+- `$MODELS_DIR/fsmn-vad`
+- `$MODELS_DIR/ct-punc`
+- `$MODELS_DIR/flux2-klein-4b`
 
 如模型尚未下载，可前台执行 `bash scripts/download_models.sh`，或用 `bash scripts/start_download_tmux.sh` 在 tmux 中下载。该脚本下载流式/离线 Paraformer、VAD、标点、SenseVoiceSmall 与 FLUX.2 模型。
 
 FLUX.2 所需的当前 Diffusers 版本要求 Python 3.11。先创建独立环境，并根据 NVIDIA 驱动安装兼容的 CUDA PyTorch，再安装项目依赖：
 
 ```bash
-UV_PYTHON_INSTALL_DIR=/disk/yaningtian/uv-python uv python install 3.11
-UV_PYTHON_INSTALL_DIR=/disk/yaningtian/uv-python uv venv --python 3.11 /disk/yaningtian/envs/duplexdraw-v2-py311
+UV_PYTHON_INSTALL_DIR="$HOME/.local/share/uv/python" uv python install 3.11
+uv venv --python 3.11 .venv
 # 按 https://pytorch.org/get-started/locally/ 安装兼容的 CUDA torch
-uv pip install --python /disk/yaningtian/envs/duplexdraw-v2-py311/bin/python torch
-uv pip install --python /disk/yaningtian/envs/duplexdraw-v2-py311/bin/python -r requirements.txt
+uv pip install --python .venv/bin/python torch
+uv pip install --python .venv/bin/python -r requirements.txt
 cp .env.example .env
 ```
 
@@ -114,14 +114,14 @@ cp .env.example .env
 ```dotenv
 MOCK_MODE=0
 ASR_DEVICE=cpu
-ASR_MODEL=/disk/yaningtian/models/paraformer-zh-streaming
+ASR_MODEL=/models/paraformer-zh-streaming
 ASR_2PASS=1
-ASR_FINAL_MODEL=/disk/yaningtian/models/paraformer-zh
-ASR_FINAL_VAD_MODEL=/disk/yaningtian/models/fsmn-vad
-ASR_PUNC_MODEL=/disk/yaningtian/models/ct-punc
-ASR_SENSEVOICE_MODEL=/disk/yaningtian/models/SenseVoiceSmall
+ASR_FINAL_MODEL=/models/paraformer-zh
+ASR_FINAL_VAD_MODEL=/models/fsmn-vad
+ASR_PUNC_MODEL=/models/ct-punc
+ASR_SENSEVOICE_MODEL=/models/SenseVoiceSmall
 IMAGE_BACKEND=flux2-klein
-IMAGE_MODEL=/disk/yaningtian/models/flux2-klein-4b
+IMAGE_MODEL=/models/flux2-klein-4b
 IMAGE_DEVICE=cuda:0
 FLUX_CPU_OFFLOAD=0
 ```
@@ -129,7 +129,7 @@ FLUX_CPU_OFFLOAD=0
 选择一张空闲 GPU，并启动：
 
 ```bash
-PYTHON_BIN=/disk/yaningtian/envs/duplexdraw-v2-py311/bin/python bash scripts/run_local.sh
+PYTHON_BIN=.venv/bin/python bash scripts/run_local.sh
 ```
 
 `FLUX_CPU_OFFLOAD=0` 适合 24GB RTX 4090，响应更快；显存不足时可改为 `1`，但推理速度会明显降低。
@@ -140,7 +140,7 @@ PYTHON_BIN=/disk/yaningtian/envs/duplexdraw-v2-py311/bin/python bash scripts/run
 
 ```dotenv
 SCENE_LLM_BASE_URL=https://your-provider.example/v1
-SCENE_LLM_API_KEY=replace-me
+SCENE_LLM_API_KEY=
 SCENE_LLM_MODEL=your-model-name
 SCENE_LLM_TIMEOUT_SECONDS=3
 ```
@@ -155,6 +155,7 @@ SCENE_LLM_TIMEOUT_SECONDS=3
 
 ```json
 {"type":"audio_config","audio_protocol":"ddpcm-v1","stream_epoch":1,"sample_rate":48000,"format":"s16le","channels":1,"language":"zh","capture_settings":{"echo_cancellation":true,"sample_rate":48000}}
+{"type":"render_config","width":1024,"height":1024}
 {"type":"text","value":"把天空改成粉色"}
 {"type":"flush"}
 {"type":"undo"}
@@ -163,6 +164,8 @@ SCENE_LLM_TIMEOUT_SECONDS=3
 ```
 
 每次连接或重同步必须先发送 `audio_config`。随后每个二进制帧由 16 字节小端头（`DDV1`、`stream_epoch:uint32`、`sequence:uint32`、`sample_count:uint32`）和单声道 `s16le` 载荷组成。缺少配置、epoch 不符或序号断裂时，服务端发送 `audio_config_required` / `audio_resync_required`，不会静默拼接不连续音频。
+
+`render_config` 可在开始语音输入前设置 `512×512`、`768×768` 或 `1024×1024`。服务端会返回 `render_configured`；一旦已开始讲话，修改会被拒绝，以保证当前话语产生的图像规格确定。
 
 `language` 可取 `zh/auto/en/yue/ja/ko`，省略时仍为 `zh`，所以旧客户端兼容。非中文和自动检测使用 SenseVoiceSmall；模型缺失时明确告警并回退 Paraformer。`ready` 和 `/api/status` 会返回后端能力表，避免误报置信度、时间戳或热词能力。
 

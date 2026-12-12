@@ -12,7 +12,7 @@
   → app/semantics.py（候选、提交、撤销、来源账本）
   → app/incremental.py + app/scene.py（增量 Patch、场景状态、Prompt）
   → app/server.py（latest-wins 调度、会话、WebSocket）
-  → app/engines.py（FLUX.2 预览与最终图）
+  → app/engines.py（FLUX.2 单张最终图）
   → web/（显示与连续控制）
 ```
 
@@ -32,7 +32,7 @@
 
 使用本地 Paraformer 流式模型自带 5.546 秒、16kHz 样例完成真实 CPU smoke test：模型加载约 22.3 秒（冷启动），首个结果约 977ms，整段流式推理约 1.59 秒，识别为“欢迎大家来体验达摩院推出的语音识别模型”。冷启动与会话推理分开记录，生产服务通过常驻模型避免每轮重复加载。
 
-测试覆盖严格音频配置与序号断裂、静音前置门控、重采样与 VAD、delta/cumulative ASR、离线二遍修订、场景 Patch 校验、候选/提交/撤销事务、填充词、等待补全、渲染抢占、渐进图、撤销和会话恢复。
+测试覆盖严格音频配置与序号断裂、静音前置门控、重采样与 VAD、delta/cumulative ASR、离线二遍修订、场景 Patch 校验、候选/提交/撤销事务、填充词、等待补全、分辨率预设、单图渲染、渲染抢占、撤销和会话恢复。
 
 本地下载 `FunAudioLLM/SenseVoiceSmall`（936,291,369 字节权重），在现有 `duplexdraw` Conda Python 3.11 / FunASR 1.4.28 环境真实加载。冷启动与静音预热纳入服务启动；预热后的英文样例二遍推理约 299ms，正确输出完整英文句子，且情感、事件、语言控制标签未进入正式转写。能力接口正确声明 SenseVoice 不提供本实现可依赖的置信度、时间戳或热词能力。
 
@@ -44,7 +44,7 @@
 
 - `/healthz` 返回 `200` 和 `ready=true`
 - WebSocket 声明 `ddpcm-v1` 且要求音频配置；48kHz 严格握手返回 `audio_configured`
-- 文本“画一只猫坐在雪地上”依次产生 candidate、accepted、preview、final
+- 文本“画一只猫坐在雪地上”依次产生 candidate、accepted、final
 - 最终 Prompt 保留“猫”和“雪地”
 - 临时服务验证后已正常停止
 

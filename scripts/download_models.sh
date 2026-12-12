@@ -4,7 +4,7 @@ set -euo pipefail
 # Run with `bash scripts/download_models.sh` (foreground), or launch via
 # `bash scripts/start_download_tmux.sh` (detached tmux session).
 PYTHON_BIN="${PYTHON_BIN:-$(command -v python)}"
-MODELS_DIR="${MODELS_DIR:-/disk/yaningtian/models}"
+MODELS_DIR="${MODELS_DIR:-./models}"
 RETRY_SECONDS="${RETRY_SECONDS:-30}"
 HF_ENDPOINT="${HF_ENDPOINT:-https://huggingface.co}"
 export HF_ENDPOINT

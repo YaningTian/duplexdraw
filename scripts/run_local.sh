@@ -7,7 +7,7 @@ cd "$PROJECT_ROOT"
 # .env supplies defaults only. Values explicitly exported by the caller (for
 # example `MOCK_MODE=0 PORT=8768 bash scripts/run_local.sh`) must win.
 CONFIG_KEYS=(
-    PROGRESSIVE_RENDER IMAGE_COMPILE IMAGE_WARMUP
+    IMAGE_COMPILE IMAGE_WARMUP
     MOCK_MODE ASR_DEVICE ASR_MODEL ASR_HUB ASR_OUTPUT_MODE
     ASR_2PASS ASR_2PASS_REQUIRED ASR_FINAL_MODEL ASR_FINAL_VAD_MODEL
     ASR_PUNC_MODEL ASR_FINAL_DEVICE ASR_MIN_FINAL_CONFIDENCE
@@ -54,21 +54,21 @@ if ! "$PYTHON_BIN" -c 'import fastapi, uvicorn, PIL' >/dev/null 2>&1; then
 fi
 
 if [[ "${MOCK_MODE:-0}" != "1" ]]; then
-    [[ -d "${ASR_MODEL:-/disk/yaningtian/models/paraformer-zh-streaming}" ]] || {
+    [[ -d "${ASR_MODEL:-/models/paraformer-zh-streaming}" ]] || {
         echo "ASR model directory is missing." >&2; exit 1;
     }
     if [[ "${ASR_2PASS:-1}" == "1" && "${ASR_2PASS_REQUIRED:-1}" == "1" ]]; then
         for model_dir in \
-            "${ASR_FINAL_MODEL:-/disk/yaningtian/models/paraformer-zh}" \
-            "${ASR_FINAL_VAD_MODEL:-/disk/yaningtian/models/fsmn-vad}" \
-            "${ASR_PUNC_MODEL:-/disk/yaningtian/models/ct-punc}"; do
+            "${ASR_FINAL_MODEL:-/models/paraformer-zh}" \
+            "${ASR_FINAL_VAD_MODEL:-/models/fsmn-vad}" \
+            "${ASR_PUNC_MODEL:-/models/ct-punc}"; do
             [[ -f "$model_dir/model.pt" ]] || {
                 echo "Required 2-pass ASR weight is missing: $model_dir/model.pt" >&2
                 exit 1
             }
         done
     fi
-    [[ -f "${IMAGE_MODEL:-/disk/yaningtian/models/flux2-klein-4b}/model_index.json" ]] || {
+    [[ -f "${IMAGE_MODEL:-/models/flux2-klein-4b}/model_index.json" ]] || {
         echo "Image model is missing or incomplete." >&2; exit 1;
     }
 fi

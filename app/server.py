@@ -56,6 +56,18 @@ CAPTURE_BOOLEAN_SETTINGS = {
     "auto_gain_control",
 }
 CAPTURE_NUMERIC_SETTINGS = {"channel_count", "sample_rate"}
+RENDER_PRESETS = {(512, 512), (768, 768), (1024, 1024)}
+
+
+def default_render_dimensions() -> tuple[int, int]:
+    try:
+        dimensions = (
+            int(os.getenv("IMAGE_WIDTH", "768")),
+            int(os.getenv("IMAGE_HEIGHT", "768")),
+        )
+    except ValueError:
+        return 768, 768
+    return dimensions if dimensions in RENDER_PRESETS else (768, 768)
 
 
 def pack_audio_frame(epoch: int, sequence: int, pcm: bytes) -> bytes:
@@ -165,6 +177,8 @@ class RenderPlan:
     prompt: str
     edit_instruction: str
     source: str = "local_fallback"
+    width: int = 768
+    height: int = 768
 
     @property
     def render_prompt(self) -> str:
@@ -203,6 +217,8 @@ class SessionState:
     render_cancel: threading.Event | None = None
     last_seen: float = field(default_factory=time.monotonic)
     seed: int = field(default_factory=lambda: secrets.randbelow(2**31 - 1))
+    render_width: int = field(default_factory=lambda: default_render_dimensions()[0])
+    render_height: int = field(default_factory=lambda: default_render_dimensions()[1])
 
     def touch(self) -> None:
         self.last_seen = time.monotonic()
@@ -443,7 +459,6 @@ async def ws_endpoint(ws: WebSocket):
     speaking = False
     seen_asr_events: set[tuple[str, int]] = set()
     protocol_v2 = ws.query_params.get("protocol") == "2"
-    progressive = protocol_v2 and os.getenv("PROGRESSIVE_RENDER", "1") == "1"
     max_pending = float(os.getenv("MAX_PENDING_MS", "2000")) / 1000
     semantic_stable = float(os.getenv("SEMANTIC_STABLE_MS", "250")) / 1000
     last_pending_at: float | None = None
@@ -1497,6 +1512,8 @@ async def ws_endpoint(ws: WebSocket):
                     session.current_prompt,
                     combined,
                     source=decision.source,
+                    width=session.render_width,
+                    height=session.render_height,
                 )
                 latest = (
                     session.epoch,
@@ -1577,135 +1594,107 @@ async def ws_endpoint(ws: WebSocket):
                 )
 
             try:
-                for stage in ["preview", "final"] if progressive else ["final"]:
-                    if stage == "final" and progressive:
-                        # No final rendering while speaking or while newer semantics
-                        # are pending. A new utterance cancels this candidate.
-                        while (
-                            speaking
-                            or pending_segments
-                            or not semantic_queue.empty()
-                            or session.semantic_busy
-                        ):
-                            if not valid():
-                                raise RenderCancelled("new speech or scene")
-                            await asyncio.sleep(0.02)
-                    if not valid():
-                        raise RenderCancelled("superseded")
-                    size = (
-                        512
-                        if stage == "preview"
-                        else int(os.getenv("IMAGE_WIDTH", "768"))
-                    )
-                    height = (
-                        512
-                        if stage == "preview"
-                        else int(os.getenv("IMAGE_HEIGHT", "768"))
-                    )
-                    started_at = time.monotonic()
-                    trace(
-                        "render_started",
-                        render_revision=plan.revision,
-                        render_stage=stage,
-                        scene_version=job_scene.version,
-                    )
-                    await send(
-                        {
-                            "type": "working",
-                            "revision": plan.revision,
-                            "stage": stage,
-                            "prompt": plan.prompt,
-                        }
-                    )
-                    try:
-                        image = await _run_in_executor(
-                            app.state.image_executor,
-                            renderer.render,
-                            plan.render_prompt,
-                            reference,
-                            token,
-                            size,
-                            height,
-                            session.seed,
-                        )
-                    except RenderCancelled:
-                        raise
-                    except Exception as exc:
-                        if token.is_set():
-                            raise RenderCancelled("superseded") from exc
-                        if is_oom_error(exc):
-                            renderer.recover_from_oom()
-                            size = height = 512
-                        elif not renderer.mock and renderer.disable_compile():
-                            pass
-                        else:
-                            raise
-                        image = await _run_in_executor(
-                            app.state.image_executor,
-                            renderer.render,
-                            plan.render_prompt,
-                            reference,
-                            token,
-                            size,
-                            height,
-                            session.seed,
-                        )
-                    render_ms = round((time.monotonic() - started_at) * 1000)
-                    if not valid():
-                        raise RenderCancelled("superseded before encoding")
-                    encode_started = time.monotonic()
-                    app.state.metrics["image_dispatches"] += 1
-                    encoded = await _run_in_executor(
-                        app.state.image_executor,
-                        image_to_bytes,
-                        image,
-                        stage == "preview",
-                    )
-                    data = base64.b64encode(encoded).decode("ascii")
-                    if not valid():
-                        raise RenderCancelled("superseded during encoding")
-                    payload = {
-                        "type": "image",
+                stage = "final"
+                if not valid():
+                    raise RenderCancelled("superseded")
+                width, height = plan.width, plan.height
+                started_at = time.monotonic()
+                trace(
+                    "render_started",
+                    render_revision=plan.revision,
+                    render_stage=stage,
+                    scene_version=job_scene.version,
+                )
+                await send(
+                    {
+                        "type": "working",
                         "revision": plan.revision,
                         "stage": stage,
                         "prompt": plan.prompt,
-                        "source": plan.source,
-                        "queue_ms": round((started_at - enqueued_at) * 1000),
-                        "planning_ms": planning_ms,
-                        "render_ms": render_ms,
-                        "encode_ms": round((time.monotonic() - encode_started) * 1000),
-                        "end_to_end_ms": round(
-                            (time.monotonic() - utterance_started) * 1000
-                        ),
                     }
-                    if protocol_v2:
-                        payload.update(
-                            image_base64=data,
-                            mime_type=(
-                                "image/webp" if stage == "preview" else "image/png"
-                            ),
-                        )
-                    else:
-                        payload["png_base64"] = data
-                    if stage == "final":
-                        session.previous_img = image
-                        session.pending_revision = None
-                        session.resume_pending = False
-                        session.snapshots.append(
-                            Snapshot(plan.revision, plan.prompt, image, job_scene)
-                        )
-                        session.snapshots[:] = session.snapshots[-10:]
-                        session.touch()
-                        app.state.metrics["generated"] += 1
-                    trace(
-                        "image_published",
-                        render_revision=plan.revision,
-                        render_stage=stage,
-                        scene_version=job_scene.version,
-                        render_ms=render_ms,
-                        encode_ms=payload["encode_ms"],
+                )
+                try:
+                    image = await _run_in_executor(
+                        app.state.image_executor,
+                        renderer.render,
+                        plan.render_prompt,
+                        reference,
+                        token,
+                        width,
+                        height,
+                        session.seed,
                     )
-                    await send(payload)
+                except RenderCancelled:
+                    raise
+                except Exception as exc:
+                    if token.is_set():
+                        raise RenderCancelled("superseded") from exc
+                    if is_oom_error(exc):
+                        renderer.recover_from_oom()
+                        width = height = 512
+                    elif not renderer.mock and renderer.disable_compile():
+                        pass
+                    else:
+                        raise
+                    image = await _run_in_executor(
+                        app.state.image_executor,
+                        renderer.render,
+                        plan.render_prompt,
+                        reference,
+                        token,
+                        width,
+                        height,
+                        session.seed,
+                    )
+                render_ms = round((time.monotonic() - started_at) * 1000)
+                if not valid():
+                    raise RenderCancelled("superseded before encoding")
+                encode_started = time.monotonic()
+                app.state.metrics["image_dispatches"] += 1
+                encoded = await _run_in_executor(
+                    app.state.image_executor, image_to_bytes, image, False
+                )
+                data = base64.b64encode(encoded).decode("ascii")
+                if not valid():
+                    raise RenderCancelled("superseded during encoding")
+                payload = {
+                    "type": "image",
+                    "revision": plan.revision,
+                    "stage": stage,
+                    "prompt": plan.prompt,
+                    "source": plan.source,
+                    "queue_ms": round((started_at - enqueued_at) * 1000),
+                    "planning_ms": planning_ms,
+                    "render_ms": render_ms,
+                    "width": width,
+                    "height": height,
+                    "encode_ms": round((time.monotonic() - encode_started) * 1000),
+                    "end_to_end_ms": round(
+                        (time.monotonic() - utterance_started) * 1000
+                    ),
+                }
+                if protocol_v2:
+                    payload.update(image_base64=data, mime_type="image/png")
+                else:
+                    payload["png_base64"] = data
+                session.previous_img = image
+                session.pending_revision = None
+                session.resume_pending = False
+                session.snapshots.append(
+                    Snapshot(plan.revision, plan.prompt, image, job_scene)
+                )
+                session.snapshots[:] = session.snapshots[-10:]
+                session.touch()
+                app.state.metrics["generated"] += 1
+                trace(
+                    "image_published",
+                    render_revision=plan.revision,
+                    render_stage=stage,
+                    scene_version=job_scene.version,
+                    render_ms=render_ms,
+                    encode_ms=payload["encode_ms"],
+                )
+                await send(payload)
             except RenderCancelled:
                 trace("render_cancelled", render_revision=plan.revision)
                 app.state.metrics["cancelled"] += 1
@@ -1754,6 +1743,9 @@ async def ws_endpoint(ws: WebSocket):
             "audio_protocol": "ddpcm-v1",
             "max_client_buffer_bytes": 524_288,
             "two_pass_ready": getattr(app.state.asr, "two_pass_ready", False),
+            "render_presets": [list(size) for size in sorted(RENDER_PRESETS)],
+            "render_width": session.render_width,
+            "render_height": session.render_height,
             "asr_capabilities": app.state.asr.public_capabilities()
             if hasattr(app.state.asr, "public_capabilities")
             else {},
@@ -1773,6 +1765,8 @@ async def ws_endpoint(ws: WebSocket):
         "published_revision": session.snapshots[-1].revision
         if session.snapshots
         else -1,
+        "render_width": session.render_width,
+        "render_height": session.render_height,
     }
     if session.previous_img is not None:
         state_payload["png_base64"] = await _png_base64(session.previous_img)
@@ -1792,6 +1786,8 @@ async def ws_endpoint(ws: WebSocket):
             session.current_prompt,
             "恢复尚未完成的场景",
             source="recovery",
+            width=session.render_width,
+            height=session.render_height,
         )
         session.pending_revision = session.revision
         latest = (session.epoch, plan, time.monotonic(), time.monotonic(), 0)
@@ -1935,6 +1931,37 @@ async def ws_endpoint(ws: WebSocket):
                                         "message": "SenseVoice unavailable; final ASR falls back to Chinese Paraformer",
                                     }
                                 )
+                elif kind == "render_config":
+                    try:
+                        width = int(message.get("width", 0))
+                        height = int(message.get("height", 0))
+                    except (TypeError, ValueError):
+                        width = height = 0
+                    if (width, height) not in RENDER_PRESETS:
+                        await send(
+                            {
+                                "type": "error",
+                                "message": "render resolution must be 512, 768, or 1024 square",
+                            }
+                        )
+                    elif audio_started or speaking:
+                        await send(
+                            {
+                                "type": "warning",
+                                "message": "select render resolution before speaking",
+                            }
+                        )
+                    else:
+                        session.render_width = width
+                        session.render_height = height
+                        session.touch()
+                        await send(
+                            {
+                                "type": "render_configured",
+                                "width": width,
+                                "height": height,
+                            }
+                        )
                 elif kind == "text":
                     value = str(message.get("value", ""))[:2000].strip()
                     if value:

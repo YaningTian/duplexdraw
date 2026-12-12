@@ -8,6 +8,7 @@ body{margin:0 auto;max-width:1060px;padding:24px}h1{margin:0 0 5px}.muted{color:
 .panel{background:#fff;border:1px solid #dce4ef;border-radius:14px;padding:19px;margin:17px 0;box-shadow:0 3px 14px #2538580a}
 .layout{display:grid;grid-template-columns:1fr 1fr;gap:17px}.image{width:100%;aspect-ratio:1;object-fit:contain;background:#e9eef5;border-radius:10px}
 button{border:0;border-radius:9px;background:#175db6;color:#fff;padding:11px 16px;cursor:pointer;margin:4px 7px 4px 0}
+button.size{background:#e7edf5;color:#203047;padding:7px 11px}button.size.active{background:#175db6;color:#fff}
 select{border:1px solid #ccd7e5;border-radius:8px;background:#fff;padding:9px;margin:4px 10px 4px 0}
 button.secondary{background:#e7edf5;color:#203047}button.danger{background:#a63b42}button:disabled{opacity:.42;cursor:not-allowed}
 textarea{width:100%;min-height:74px;box-sizing:border-box;border:1px solid #ccd7e5;border-radius:9px;padding:9px;font-size:15px}
@@ -20,6 +21,7 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:13px}.metric{font-size:
 <div class="panel"><b>系统状态：</b> <span class="badge" id="status">连接中</span><p>
 <button id="start" disabled>🎙 开始连续聆听</button><button id="stop" disabled class="secondary">停止</button>
 <button id="undo" class="secondary">撤销上一步</button><button id="reset" class="danger">重置会话</button></p>
+<p><b>生图分辨率：</b><button class="size" data-size="512">512 × 512</button><button class="size" data-size="768">768 × 768</button><button class="size" data-size="1024">1024 × 1024</button><small class="muted" id="resolution">语音和文本指令通用；每次仅生成一张图</small></p>
 <label>识别语言：<select id="language"><option value="zh">中文（Paraformer）</option><option value="auto">自动检测</option><option value="en">English</option><option value="yue">粤语</option><option value="ja">日本語</option><option value="ko">한국어</option></select></label>
 <small class="muted" id="session">正在建立会话…</small></div>
 <div class="layout">
@@ -38,13 +40,16 @@ const sidKey='duplexdraw.session.v2';
 let sessionId=localStorage.getItem(sidKey)||((crypto.randomUUID&&crypto.randomUUID())||Math.random().toString(36).slice(2));
 localStorage.setItem(sidKey,sessionId);
 let ws,ctx,stream,worklet,muteGain,recording=false,retry=1000,pingTimer,streamEpoch=0,audioSequence=0,audioNeedsResync=false,maxBufferedBytes=524288,flushCounter=0,flushWaiters=new Map();
+let imageSize=Number(localStorage.getItem('duplexdraw.image_size'))||768;
 function setStatus(text,live=false){$('status').textContent=text;$('status').className='badge'+(live?' live':'')}
+function renderSizeUi(){document.querySelectorAll('button.size').forEach(b=>{const active=Number(b.dataset.size)===imageSize;b.classList.toggle('active',active);b.disabled=recording});$('resolution').textContent=`${imageSize} × ${imageSize} · 语音和文本指令通用；每次仅生成一张图`}
+function sendRenderConfig(){sendJson({type:'render_config',width:imageSize,height:imageSize})}
 let displayedRevision=-1,displayedFinal=false;
 function socketUrl(){const scheme=location.protocol==='https:'?'wss':'ws';return `${scheme}://${location.host}/ws?protocol=2&session_id=${encodeURIComponent(sessionId)}`}
 function sendJson(payload){if(ws&&ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify(payload))}
 function configureAudio(){if(!ctx||!ws||ws.readyState!==WebSocket.OPEN)return;streamEpoch=(streamEpoch+1)>>>0;audioSequence=0;const s=(stream&&stream.getAudioTracks()[0]?.getSettings())||{};sendJson({type:'audio_config',audio_protocol:'ddpcm-v1',stream_epoch:streamEpoch,sample_rate:ctx.sampleRate,format:'s16le',channels:1,frame_ms:100,language:$('language').value,capture_settings:{echo_cancellation:s.echoCancellation,noise_suppression:s.noiseSuppression,auto_gain_control:s.autoGainControl,channel_count:s.channelCount,sample_rate:s.sampleRate}})}
 function connect(){clearInterval(pingTimer);setStatus('连接中');ws=new WebSocket(socketUrl());ws.binaryType='arraybuffer';
- ws.onopen=()=>{retry=1000;setStatus('已连接',true);$('start').disabled=false;if(recording&&ctx)configureAudio();pingTimer=setInterval(()=>sendJson({type:'ping'}),20000)};
+ ws.onopen=()=>{retry=1000;setStatus('已连接',true);sendRenderConfig();$('start').disabled=false;if(recording&&ctx)configureAudio();pingTimer=setInterval(()=>sendJson({type:'ping'}),20000)};
  ws.onclose=()=>{clearInterval(pingTimer);setStatus('连接断开，正在重连');$('start').disabled=true;setTimeout(connect,retry);retry=Math.min(10000,retry*1.7)};
  ws.onmessage=e=>handle(JSON.parse(e.data));}
 function metrics(m){const parts=[];if(m.planning_ms!=null)parts.push(`理解 ${m.planning_ms}ms`);if(m.queue_ms!=null)parts.push(`排队 ${m.queue_ms}ms`);if(m.render_ms!=null)parts.push(`生图 ${m.render_ms}ms`);if(m.end_to_end_ms)parts.push(`端到端 ${m.end_to_end_ms}ms`);return parts.join(' · ')}
@@ -56,6 +61,7 @@ function handle(m){
  if(m.type==='audio_resync_required'||m.type==='audio_config_required'){audioNeedsResync=false;if(recording&&ctx)configureAudio();$('stats').textContent='音频流已重新同步：'+(m.reason||'需要重新配置')}
  if(m.type==='asr_finalizing')$('stats').textContent='正在进行第二遍语音确认…';
  if(m.type==='asr_finalized')$('stats').textContent=`最终语音已确认${m.corrected?'，已修正识别':''} · ${m.latency_ms}ms`;
+ if(m.type==='render_configured'){$('resolution').textContent=`${m.width} × ${m.height} · 语音和文本指令通用；每次仅生成一张图`;imageSize=m.width;localStorage.setItem('duplexdraw.image_size',String(imageSize));renderSizeUi()}
  if(m.type==='audio_quality'&&m.quality!=='ok')$('stats').textContent=m.quality==='clipped'?'输入音量过高，可能削波失真':'输入音量偏低，识别准确率可能下降';
  if(m.type==='session_state'){displayedRevision=m.published_revision??-1;displayedFinal=!!m.png_base64;$('transcript').textContent=m.transcript||'（尚无文字）';$('prompt').textContent=m.prompt||'—';$('scene').textContent=JSON.stringify(m.scene||{},null,2);$('diagnostics').textContent=JSON.stringify({records:m.diagnostics||[],semantic_transactions:m.semantic_transactions||[]},null,2);$('semantic').textContent=m.pending_text?'等待补全：'+m.pending_text:'等待描述';if(m.png_base64)$('image').src='data:image/png;base64,'+m.png_base64;else $('image').removeAttribute('src')}
  if(m.type==='speech_start')setStatus(m.interrupted_render?'检测到讲话，已中断旧生成':'正在聆听',true);
@@ -65,9 +71,9 @@ function handle(m){
  if(m.type==='planning'){$('stats').textContent=`正在理解版本 ${m.revision}…`;setStatus('正在理解指令',true)}
  if(m.type==='noop'){$('stats').textContent=m.message||'本次指令未产生场景变化；可继续补充描述';setStatus(recording?'持续聆听中':'等待下一条指令',true)}
  if(m.type==='scheduled'){$('prompt').textContent=m.prompt;$('stats').textContent=`已排队 ${m.operation} · 版本 ${m.revision} · ${m.source}`}
- if(m.type==='working'){setStatus(m.stage==='preview'?'正在生成快速预览':'正在生成最终画面（仍可继续讲话）',true);$('stats').textContent=`正在生成版本 ${m.revision} · ${m.stage==='preview'?'预览':'最终图'}…`}
+ if(m.type==='working'){setStatus('正在生成画面（仍可继续讲话）',true);$('stats').textContent=`正在生成版本 ${m.revision}…`}
  if(m.type==='cancelled'){setStatus('旧生成已取消，等待最新指令',true);$('stats').textContent=`已抢占版本 ${m.revision}`}
- if(m.type==='image'){if(!m.restored&&(m.revision<displayedRevision||(m.revision===displayedRevision&&displayedFinal&&m.stage==='preview')))return;displayedRevision=m.revision;displayedFinal=m.stage!=='preview';$('image').src=`data:${m.mime_type||'image/png'};base64,${m.image_base64||m.png_base64}`;$('prompt').textContent=m.prompt||'—';$('stats').textContent=`版本 ${m.revision} · ${metrics(m)}`;setStatus(m.stage==='preview'?'预览，正在完善':(recording?'持续聆听中':'画面已更新'),true)}
+ if(m.type==='image'){if(!m.restored&&m.revision<displayedRevision)return;displayedRevision=m.revision;displayedFinal=true;$('image').src=`data:${m.mime_type||'image/png'};base64,${m.image_base64||m.png_base64}`;$('prompt').textContent=m.prompt||'—';$('stats').textContent=`版本 ${m.revision} · ${m.width||imageSize}×${m.height||imageSize} · ${metrics(m)}`;setStatus(recording?'持续聆听中':'画面已更新',true)}
  if(m.type==='reset_done'){$('transcript').textContent='（尚无文字）';$('prompt').textContent='—';$('image').removeAttribute('src');$('semantic').textContent='等待描述';$('scene').textContent='{}';$('stats').textContent=m.reason==='undo'?'已撤销至空画布':'已重置'}
  if(m.type==='warning'){$('stats').textContent='提示：'+m.message;console.warn(m.message)}
  if(m.type==='error'){$('stats').textContent='错误：'+m.message;setStatus('发生错误');console.error(m.message)}
@@ -79,13 +85,14 @@ async function start(){if(recording||!ws||ws.readyState!==WebSocket.OPEN)return;
  stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
  ctx=new AudioContext();await ctx.resume();await ctx.audioWorklet.addModule('/static/capture-worklet.js');
  worklet=new AudioWorkletNode(ctx,'mic-capture');const src=ctx.createMediaStreamSource(stream);worklet.port.onmessage=e=>{const m=e.data||{};if(m.type==='audio')sendAudio(m.data);if(m.type==='flushed'){const done=flushWaiters.get(m.requestId);flushWaiters.delete(m.requestId);if(done)done()}};
- muteGain=ctx.createGain();muteGain.gain.value=0;src.connect(worklet);worklet.connect(muteGain);muteGain.connect(ctx.destination);recording=true;configureAudio();$('start').disabled=true;$('stop').disabled=false;setStatus('持续聆听中',true);
- }catch(e){await releaseAudio();$('start').disabled=false;$('stop').disabled=true;setStatus('麦克风启用失败');alert('无法启用麦克风：'+e.message)}}
-async function stop(){if(!recording)return;$('stop').disabled=true;await flushWorklet();sendJson({type:'flush'});await releaseAudio();$('start').disabled=false;setStatus('已停止，正在处理尾部语音',true)}
+ muteGain=ctx.createGain();muteGain.gain.value=0;src.connect(worklet);worklet.connect(muteGain);muteGain.connect(ctx.destination);recording=true;renderSizeUi();configureAudio();$('start').disabled=true;$('stop').disabled=false;setStatus('持续聆听中',true);
+ }catch(e){await releaseAudio();renderSizeUi();$('start').disabled=false;$('stop').disabled=true;setStatus('麦克风启用失败');alert('无法启用麦克风：'+e.message)}}
+async function stop(){if(!recording)return;$('stop').disabled=true;await flushWorklet();sendJson({type:'flush'});await releaseAudio();renderSizeUi();$('start').disabled=false;setStatus('已停止，正在处理尾部语音',true)}
 $('start').onclick=start;$('stop').onclick=stop;$('undo').onclick=()=>sendJson({type:'undo'});$('reset').onclick=()=>sendJson({type:'reset'});
 $('language').onchange=()=>{localStorage.setItem('duplexdraw.language',$('language').value);if(recording)configureAudio()};$('language').value=localStorage.getItem('duplexdraw.language')||'zh';
+document.querySelectorAll('button.size').forEach(b=>b.onclick=()=>{if(recording)return;imageSize=Number(b.dataset.size);localStorage.setItem('duplexdraw.image_size',String(imageSize));renderSizeUi();sendRenderConfig()});renderSizeUi();
 $('inspect').onclick=()=>sendJson({type:'diagnostics'});
-$('send').onclick=()=>{const value=$('text').value.trim();if(value){sendJson({type:'text',value});$('text').value=''}};
+$('send').onclick=()=>{const value=$('text').value.trim();if(value){sendRenderConfig();sendJson({type:'text',value});$('text').value=''}};
 $('text').addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter')$('send').click()});
 connect();
 </script></body></html>

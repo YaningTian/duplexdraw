@@ -165,13 +165,13 @@ class StreamingASR:
             )
             if two_pass:
                 final_model = os.getenv(
-                    "ASR_FINAL_MODEL", "/disk/yaningtian/models/paraformer-zh"
+                    "ASR_FINAL_MODEL", "/models/paraformer-zh"
                 )
                 vad_model = os.getenv(
-                    "ASR_FINAL_VAD_MODEL", "/disk/yaningtian/models/fsmn-vad"
+                    "ASR_FINAL_VAD_MODEL", "/models/fsmn-vad"
                 )
                 punc_model = os.getenv(
-                    "ASR_PUNC_MODEL", "/disk/yaningtian/models/ct-punc"
+                    "ASR_PUNC_MODEL", "/models/ct-punc"
                 )
                 required = os.getenv("ASR_2PASS_REQUIRED", "1") == "1"
                 missing = []
@@ -204,7 +204,7 @@ class StreamingASR:
                         vad_kwargs={"max_single_segment_time": 30_000},
                     )
             sensevoice_path = os.getenv(
-                "ASR_SENSEVOICE_MODEL", "/disk/yaningtian/models/SenseVoiceSmall"
+                "ASR_SENSEVOICE_MODEL", "/models/SenseVoiceSmall"
             )
             sensevoice_enabled = (
                 two_pass
@@ -514,7 +514,7 @@ class ImageRenderer:
         if not self.mock:
             import torch
 
-            default_model = "/disk/yaningtian/models/flux2-klein-4b"
+            default_model = "/models/flux2-klein-4b"
             model_id = os.getenv("IMAGE_MODEL", default_model)
             from diffusers import Flux2KleinPipeline
 

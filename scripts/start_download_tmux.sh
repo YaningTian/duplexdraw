@@ -10,7 +10,7 @@ PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SESSION="${TMUX_SESSION:-duplexdraw-models}"
 LOG_FILE="${DOWNLOAD_LOG:-$PROJECT_ROOT/download_models.log}"
 PYTHON_BIN="${PYTHON_BIN:-$(python -c 'import sys; print(sys.executable)')}"
-MODELS_DIR="${MODELS_DIR:-/disk/yaningtian/models}"
+MODELS_DIR="${MODELS_DIR:-./models}"
 RETRY_SECONDS="${RETRY_SECONDS:-30}"
 HF_ENDPOINT="${HF_ENDPOINT:-https://huggingface.co}"
 

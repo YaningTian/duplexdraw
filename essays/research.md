@@ -93,14 +93,14 @@
 以下命令只在独立环境中运行：
 
 ```bash
-cd /home/yaningtian/duplexdraw/duplexdraw-starter/essays/code/X2Streaming-ASR
+cd essays/code/X2Streaming-ASR
 conda create -n x2streamingasr python=3.11 -y
 conda activate x2streamingasr
 pip install -r requirements.txt
 
 huggingface-cli download x-square-robot/X2Streaming-ASR-4B-1009 \
-  --local-dir /disk/yaningtian/models/X2Streaming-ASR-4B-1009
-export MODEL_PATH=/disk/yaningtian/models/X2Streaming-ASR-4B-1009
+  --local-dir ./models/X2Streaming-ASR-4B-1009
+export MODEL_PATH=./models/X2Streaming-ASR-4B-1009
 
 # 具体参数以保存的 README_zh.md 为准
 python infer.py --config configs/infer.yaml --model_path "$MODEL_PATH"
@@ -159,16 +159,16 @@ idle / noidle / speaking / turn_end / backchannel / uncertain
 ### 4.3 上游运行方式
 
 ```bash
-cd /home/yaningtian/duplexdraw/duplexdraw-starter/essays/code/X2-Turn
+cd essays/code/X2-Turn
 conda env create -f environments/environment-transformers.yml
 conda activate x2-turn
 python -m pip install -e ./turn-demo
 
 huggingface-cli download x-square-robot/X2-Turn-4B-0812 \
-  --local-dir /disk/yaningtian/models/X2-Turn-4B-0812
+  --local-dir ./models/X2-Turn-4B-0812
 
 cd turn-demo
-MODEL=/disk/yaningtian/models/X2-Turn-4B-0812 bash run.sh
+MODEL=./models/X2-Turn-4B-0812 bash run.sh
 ```
 
 该模型是 4B 级模型。完整 vLLM/full-duplex demo 使用另一套环境和 patched vLLM，具体见保存的 `README_zh.md` 与 `full-duplex-demo/README.md`。
@@ -234,7 +234,7 @@ blank / idle / nonidle / speak
 ### 5.3 上游运行方式
 
 ```bash
-cd /home/yaningtian/duplexdraw/duplexdraw-starter/essays/code/SoulX-Duplug
+cd essays/code/SoulX-Duplug
 conda create -n soulx-duplug python=3.10 -y
 conda activate soulx-duplug
 pip install -r requirements.txt
@@ -466,7 +466,7 @@ Voice-Light 的“音频是否已实际播放”不能机械等同于“图像�
 Voice-Light 要求 Python 3.12，并包含 NeMo、Qwen、Kyutai TTS、数据库与部署依赖，不能安装到现有 `duplexdraw` 环境中：
 
 ```bash
-cd /home/yaningtian/duplexdraw/duplexdraw-starter/essays/code/Voice-Light
+cd essays/code/Voice-Light
 conda create -n voice-light-research python=3.12 -y
 conda activate voice-light-research
 pip install uv

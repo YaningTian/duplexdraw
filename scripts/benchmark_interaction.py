@@ -36,7 +36,6 @@ def main():
     for optimized in (False, True):
         renderer.pipe.transformer = compiled if optimized else eager
         os.environ["RENDER_DEBOUNCE_MS"] = "50" if optimized else "150"
-        os.environ["PROGRESSIVE_RENDER"] = "1" if optimized else "0"
         for editing in (False, True):
             firsts, finals = [], []
             with (
